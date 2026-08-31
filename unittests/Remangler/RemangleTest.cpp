@@ -219,3 +219,43 @@ TEST(TestSwiftRemangler, InvalidUTF8Identifier) {
     ASSERT_FALSE(b.remangleSuccess(infixOperator(text)));
   }
 }
+
+/// A mangled name for a struct `A` nested \p Depth levels inside itself, with
+/// every level's generic argument list bound at once. Demangling it rebuilds the
+/// context chain with one recursive call per nesting level.
+static std::string nestedBoundGeneric(unsigned Depth) {
+  std::string Mangled = "$s4main";
+  for (unsigned I = 0; I < Depth; ++I)
+    Mangled += "1AV";
+  Mangled += "y";
+  Mangled += std::string(Depth - 1, '_');
+  Mangled += "G";
+  return Mangled;
+}
+
+TEST(TestSwiftRemangler, NestingDepthLimit) {
+  using namespace swift::Demangle;
+
+  // Nesting past the demangler's limit fails instead of recursing until the
+  // stack is exhausted.
+  Demangler Dem;
+  ASSERT_EQ(Dem.demangleSymbol(nestedBoundGeneric(100000)), nullptr);
+  ASSERT_FALSE(Dem.isTooComplex());
+
+  // Nesting the demangler does handle still demangles.
+  Demangler UnderDem;
+  ASSERT_NE(UnderDem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
+}
+
+TEST(TestSwiftRemangler, LoweredNestingDepthLimit) {
+  using namespace swift::Demangle;
+
+  // Callers parsing untrusted names, such as the distributed runtime demangling
+  // a target identifier, can tighten the limit below the default.
+  Demangler Dem;
+  Dem.setDepthLimit(64);
+  ASSERT_EQ(Dem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
+
+  Demangler DefaultDem;
+  ASSERT_NE(DefaultDem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
+}

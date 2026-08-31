@@ -2240,7 +2240,9 @@ NodePointer Demangler::demangleBoundGenericType() {
   NodePointer Nominal = popTypeAndGetAnyGeneric();
   if (!Nominal)
     return nullptr;
-  NodePointer BoundNode = demangleBoundGenericArgs(Nominal, TypeListList, 0);
+  NodePointer BoundNode = demangleBoundGenericArgs(Nominal, TypeListList,
+                                                   /*TypeListIdx=*/0,
+                                                   /*depth=*/0);
   if (!BoundNode)
     return nullptr;
   addChild(BoundNode, RetroactiveConformances);
@@ -2269,11 +2271,16 @@ bool Demangle::nodeConsumesGenericArgs(Node *node) {
 
 NodePointer Demangler::demangleBoundGenericArgs(NodePointer Nominal,
                                     const Vector<NodePointer> &TypeLists,
-                                    size_t TypeListIdx) {
+                                    size_t TypeListIdx, unsigned depth) {
   // TODO: This would be a lot easier if we represented bound generic args
   // flatly in the demangling tree, since that's how they're mangled and also
   // how the runtime generally wants to consume them.
-  
+
+  // The context chain below is as deep as the mangled name says it is, and each
+  // level costs a stack frame, so refuse to walk past the depth limit
+  if (depth > DepthLimit)
+    return nullptr;
+
   if (!Nominal)
     return nullptr;
 
@@ -2313,7 +2320,7 @@ NodePointer Demangler::demangleBoundGenericArgs(NodePointer Nominal,
     NodePointer BoundParent = nullptr;
     if (Context->getKind() == Node::Kind::Extension) {
       BoundParent = demangleBoundGenericArgs(Context->getChild(1), TypeLists,
-                                             TypeListIdx);
+                                             TypeListIdx, depth + 1);
       BoundParent = createWithChildren(Node::Kind::Extension,
                                        Context->getFirstChild(),
                                        BoundParent);
@@ -2322,7 +2329,8 @@ NodePointer Demangler::demangleBoundGenericArgs(NodePointer Nominal,
         addChild(BoundParent, Context->getChild(2));
       }
     } else {
-      BoundParent = demangleBoundGenericArgs(Context, TypeLists, TypeListIdx);
+      BoundParent = demangleBoundGenericArgs(Context, TypeLists, TypeListIdx,
+                                             depth + 1);
     }
     // Rebuild this type with the new parent type, which may have
     // had its generic arguments applied.
