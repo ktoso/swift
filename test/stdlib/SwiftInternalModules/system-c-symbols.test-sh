@@ -1,0 +1,8 @@
+// No toolchain library defines a C symbol of swift-system under its own name.
+// REQUIRES: swift_internal_system_static, static_stdlib, OS=linux-gnu
+// RUN: %llvm-nm --defined-only %target-static-stdlib-path/libswift_SwiftInternalSystem.a | %FileCheck %s
+// RUN: %llvm-nm --defined-only %platform-dylib-dir/%target-library-name(swift_SwiftInternalSystem) | %FileCheck --check-prefix=DYLIB %s
+// CHECK-NOT: {{ csystem_}}
+// CHECK: _swift_internal_system_csystem_posix_dup3
+// CHECK-NOT: {{ csystem_}}
+// DYLIB-NOT: {{ csystem_}}

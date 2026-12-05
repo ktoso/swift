@@ -68,25 +68,25 @@ endif()
 
 # The experimental io_uring backend on Linux, the `ExperimentalIOUring` trait of
 # the package. It imports `SystemPackage` and `SystemSockets` of swift-system,
-# which are built as the private modules `_PlatformExecutorsSystem` and
-# `_PlatformExecutorsSystemSockets`, with `CSystem` as
-# `_PlatformExecutorsSystemCShims`.
+# which are built as the modules `_SwiftInternalSystem` and
+# `_SwiftInternalSystemSockets`, with `CSystem` as
+# `_SwiftInternalSystemCShims`.
 set(swift_async_io_linux_compile_flags)
 set(swift_async_io_linux_module_depends)
 if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING)
   list(APPEND swift_async_io_linux_compile_flags
     -D ExperimentalIOUring
-    -module-alias SystemPackage=_PlatformExecutorsSystem
-    -module-alias SystemSockets=_PlatformExecutorsSystemSockets
-    -module-alias CSystem=_PlatformExecutorsSystemCShims
-    -Xcc -fmodule-map-file=${SWIFTLIB_DIR}/_PlatformExecutorsSystemCShims/module.modulemap)
+    -module-alias SystemPackage=_SwiftInternalSystem
+    -module-alias SystemSockets=_SwiftInternalSystemSockets
+    -module-alias CSystem=_SwiftInternalSystemCShims
+    -Xcc -fmodule-map-file=${SWIFTLIB_DIR}/_SwiftInternalSystemCShims/module.modulemap)
   if(SWIFT_BUILD_STATIC_STDLIB)
     list(APPEND swift_async_io_linux_compile_flags
-      -Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystem
-      -Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystemSockets)
+      -Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalSystem
+      -Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalSystemSockets)
   endif()
   list(APPEND swift_async_io_linux_module_depends
-    _PlatformExecutorsSystem _PlatformExecutorsSystemSockets)
+    _SwiftInternalSystem _SwiftInternalSystemSockets)
 endif()
 
 add_swift_target_library(swiftAsyncIO ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB

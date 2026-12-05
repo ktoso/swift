@@ -156,6 +156,33 @@ if(SwiftRuntime_ENABLE_swiftinternalcollections)
       ${_swift_internal_collections_options})
 endif()
 
+# SwiftInternalSystem
+if(SwiftRuntime_ENABLE_swiftinternalsystem)
+  # `IORing` uses `Synchronization`, from the tree of its build.
+  if(NOT SwiftRuntime_ENABLE_synchronization)
+    message(FATAL_ERROR "SwiftInternalSystem requires Synchronization")
+  endif()
+  ExternalProject_Get_Property(Synchronization BINARY_DIR)
+  set(_synchronization_binary_dir "${BINARY_DIR}")
+  set(_swift_internal_system_options)
+  if(DEFINED SwiftInternalSystem_SWIFT_SYSTEM_SOURCE_DIR)
+    list(APPEND _swift_internal_system_options
+      -DSwiftInternalSystem_SWIFT_SYSTEM_SOURCE_DIR=${SwiftInternalSystem_SWIFT_SYSTEM_SOURCE_DIR})
+  endif()
+  ExternalProject_Add(SwiftInternalSystem
+    PREFIX "SwiftInternalSystem"
+    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SwiftInternalSystem"
+    DEPENDS Synchronization
+    INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
+    INSTALL_COMMAND ""
+    # To ensure incremental builds work as expected
+    BUILD_ALWAYS 1
+    CMAKE_ARGS
+      ${COMMON_OPTIONS}
+      -DSwiftSynchronization_DIR=${_synchronization_binary_dir}/cmake/SwiftSynchronization
+      ${_swift_internal_system_options})
+endif()
+
 # PlatformExecutors
 if(SwiftRuntime_ENABLE_platformexecutors)
   # It uses `Synchronization` and `SwiftInternalCollections`, from the trees of
@@ -197,17 +224,23 @@ if(SwiftRuntime_ENABLE_asyncio)
   set(_swift_internal_collections_binary_dir "${BINARY_DIR}")
   ExternalProject_Get_Property(PlatformExecutors BINARY_DIR)
   set(_platform_executors_binary_dir "${BINARY_DIR}")
+  set(_async_io_depends Synchronization SwiftInternalCollections PlatformExecutors)
   set(_async_io_options)
-  foreach(option ENABLE_IO_URING SWIFT_SYSTEM_SOURCE_DIR)
-    if(DEFINED SwiftAsyncIO_${option})
-      list(APPEND _async_io_options
-        -DSwiftAsyncIO_${option}=${SwiftAsyncIO_${option}})
+  # The io_uring backend uses `SwiftInternalSystem`, from the tree of its build.
+  if(SwiftAsyncIO_ENABLE_IO_URING)
+    if(NOT SwiftRuntime_ENABLE_swiftinternalsystem)
+      message(FATAL_ERROR "The io_uring backend of AsyncIO requires SwiftInternalSystem")
     endif()
-  endforeach()
+    ExternalProject_Get_Property(SwiftInternalSystem BINARY_DIR)
+    list(APPEND _async_io_depends SwiftInternalSystem)
+    list(APPEND _async_io_options
+      -DSwiftAsyncIO_ENABLE_IO_URING=${SwiftAsyncIO_ENABLE_IO_URING}
+      -DSwiftInternalSystem_DIR=${BINARY_DIR}/cmake/SwiftInternalSystem)
+  endif()
   ExternalProject_Add(AsyncIO
     PREFIX "AsyncIO"
     SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AsyncIO"
-    DEPENDS Synchronization SwiftInternalCollections PlatformExecutors
+    DEPENDS ${_async_io_depends}
     INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
     INSTALL_COMMAND ""
     # To ensure incremental builds work as expected

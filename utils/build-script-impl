@@ -2074,19 +2074,20 @@ for host in "${ALL_HOSTS[@]}"; do
                     )
                 fi
 
+                if [[ -d "${SWIFT_SYSTEM_SOURCE_DIR}" && \
+                      -n "$(ls -A "${SWIFT_SYSTEM_SOURCE_DIR}")" ]] ; then
+                    cmake_options=(
+                        "${cmake_options[@]}"
+                        -DSWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE="${SWIFT_SYSTEM_SOURCE_DIR}"
+                    )
+                fi
+
                 if [[ -d "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}" && \
                       -n "$(ls -A "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}")" ]] ; then
                     cmake_options=(
                         "${cmake_options[@]}"
                         -DSWIFT_PLATFORM_EXECUTORS_SOURCE_DIR="${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}"
                     )
-                    if [[ -d "${SWIFT_SYSTEM_SOURCE_DIR}" && \
-                          -n "$(ls -A "${SWIFT_SYSTEM_SOURCE_DIR}")" ]] ; then
-                        cmake_options=(
-                            "${cmake_options[@]}"
-                            -DSWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE="${SWIFT_SYSTEM_SOURCE_DIR}"
-                        )
-                    fi
                 fi
 
                 if [[ "${SWIFT_STDLIB_TRACING}" ]] ; then

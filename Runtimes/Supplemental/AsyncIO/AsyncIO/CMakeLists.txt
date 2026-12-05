@@ -137,24 +137,23 @@ if(NOT BUILD_SHARED_LIBS)
 endif()
 # The experimental io_uring backend, the `ExperimentalIOUring` trait of the
 # package. It imports `SystemPackage` and `SystemSockets` of swift-system, which
-# are built as the private modules `_PlatformExecutorsSystem` and
-# `_PlatformExecutorsSystemSockets`, with `CSystem` as
-# `_PlatformExecutorsSystemCShims`.
+# are built as the modules `_SwiftInternalSystem` and
+# `_SwiftInternalSystemSockets`, with `CSystem` as `_SwiftInternalSystemCShims`,
+# by the SwiftInternalSystem project.
 if(SwiftAsyncIO_ENABLE_IO_URING)
   target_compile_options(swiftAsyncIO PRIVATE
     "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-D ExperimentalIOUring>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias SystemPackage=_PlatformExecutorsSystem>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias SystemSockets=_PlatformExecutorsSystemSockets>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias CSystem=_PlatformExecutorsSystemCShims>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -fmodule-map-file=${SwiftAsyncIO_SYSTEM_C_MODULE_MAP}>")
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias SystemPackage=_SwiftInternalSystem>"
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias SystemSockets=_SwiftInternalSystemSockets>"
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias CSystem=_SwiftInternalSystemCShims>")
   if(NOT BUILD_SHARED_LIBS)
     target_compile_options(swiftAsyncIO PRIVATE
-      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystem>"
-      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystemSockets>")
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalSystem>"
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalSystemSockets>")
   endif()
   target_link_libraries(swiftAsyncIO PRIVATE
-    swift_PlatformExecutorsSystem
-    swift_PlatformExecutorsSystemSockets)
+    swift_SwiftInternalSystem
+    swift_SwiftInternalSystemSockets)
 endif()
 target_link_libraries(swiftAsyncIO PRIVATE
   swift_AsyncIOCShims

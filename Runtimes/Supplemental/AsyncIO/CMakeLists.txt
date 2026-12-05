@@ -34,19 +34,11 @@ set(${PROJECT_NAME}_SWIFTC_SOURCE_DIR
 
 # The experimental io_uring backend on Linux with glibc, the
 # `ExperimentalIOUring` trait of swift-platform-executors. It uses swift-system,
-# built from the swift-system checkout as private modules.
+# built by the SwiftInternalSystem project.
 option(${PROJECT_NAME}_ENABLE_IO_URING
   "Enable the experimental io_uring backend on Linux with glibc" OFF)
-set(${PROJECT_NAME}_SWIFT_SYSTEM_SOURCE_DIR
-  "${${PROJECT_NAME}_SWIFTC_SOURCE_DIR}/../swift-system"
-  CACHE PATH "Path to the swift-system checkout")
-if(${PROJECT_NAME}_ENABLE_IO_URING)
-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "The io_uring backend of Swift AsyncIO is only for Linux")
-  endif()
-  if(NOT IS_DIRECTORY "${${PROJECT_NAME}_SWIFT_SYSTEM_SOURCE_DIR}/Sources/SystemSockets")
-    message(FATAL_ERROR "The io_uring backend of Swift AsyncIO needs a swift-system checkout with SystemSockets, which is not at ${${PROJECT_NAME}_SWIFT_SYSTEM_SOURCE_DIR}")
-  endif()
+if(${PROJECT_NAME}_ENABLE_IO_URING AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "The io_uring backend of Swift AsyncIO is only for Linux")
 endif()
 
 # Hook point for vendor-specific extensions to the build system
@@ -61,6 +53,12 @@ find_package(SwiftOverlay REQUIRED)
 find_package(SwiftSynchronization REQUIRED)
 find_package(SwiftPlatformExecutors REQUIRED)
 find_package(SwiftInternalCollections REQUIRED)
+if(${PROJECT_NAME}_ENABLE_IO_URING)
+  find_package(SwiftInternalSystem REQUIRED)
+  if(NOT TARGET swift_SwiftInternalSystemSockets)
+    message(FATAL_ERROR "The io_uring backend of Swift AsyncIO needs _SwiftInternalSystemSockets, which the SwiftInternalSystem project didn't build: its swift-system checkout has no SystemSockets")
+  endif()
+endif()
 
 include(GNUInstallDirs)
 
@@ -109,7 +107,4 @@ add_link_options($<$<PLATFORM_ID:Windows>:LINKER:/WX>)
 # Ensure all symbols are fully resolved on Linux
 add_link_options($<$<PLATFORM_ID:Android,Linux>:LINKER:-z,defs>)
 
-if(${PROJECT_NAME}_ENABLE_IO_URING)
-  add_subdirectory(_PlatformExecutorsSystem)
-endif()
 add_subdirectory(AsyncIO)

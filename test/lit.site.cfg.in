@@ -177,6 +177,13 @@ if "@SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS@" == "TRUE":
     config.available_features.add('platform_executors')
 if "@SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS@" == "TRUE":
     config.available_features.add('swift_internal_collections')
+if "@SWIFT_BUILD_SWIFT_INTERNAL_SYSTEM@" == "TRUE":
+    config.available_features.add('swift_internal_system')
+    # The static archive is only built with a static stdlib. The `static_stdlib`
+    # feature only checks that libswiftCore.a exists, which a stale build
+    # directory can satisfy.
+    if "@SWIFT_BUILD_STATIC_STDLIB@" == "TRUE":
+        config.available_features.add('swift_internal_system_static')
 if "@SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE@" == "TRUE":
     config.available_features.add('default_executors')
 if "@SWIFT_ENABLE_ASYNC_IO@" == "TRUE":

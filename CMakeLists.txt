@@ -843,9 +843,18 @@ set(SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE
 swift_internal_modules_check_checkout("${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE}"
   SWIFT_INTERNAL_COLLECTIONS_SOURCE_PROBLEM
   PATHS ${SwiftInternalCollections_REQUIRED_PATHS})
+swift_internal_modules_check_checkout("${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE}"
+  SWIFT_INTERNAL_SYSTEM_SOURCE_PROBLEM
+  PATHS ${SwiftInternalSystem_REQUIRED_PATHS})
+swift_internal_modules_check_checkout("${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE}"
+  SWIFT_INTERNAL_SYSTEM_SOCKETS_SOURCE_PROBLEM
+  PATHS ${SwiftInternalSystem_SOCKETS_REQUIRED_PATHS}
+  CONTENTS ${SwiftInternalSystem_SOCKETS_REQUIRED_CONTENTS})
 # The platforms of the clients: `PlatformExecutors` and `AsyncIO` for
-# `_SwiftInternalCollections`.
+# `_SwiftInternalCollections`, the io_uring backend of `AsyncIO` for
+# `_SwiftInternalSystem`.
 set(SWIFT_INTERNAL_COLLECTIONS_SDKS ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
+set(SWIFT_INTERNAL_SYSTEM_SDKS LINUX)
 
 option(SWIFT_ENABLE_PLATFORM_EXECUTORS
   "Enable build of the platform executors modules"
@@ -906,7 +915,7 @@ endif()
 
 # The experimental io_uring backend of `AsyncIO` on Linux, the
 # `ExperimentalIOUring` trait of swift-platform-executors. It uses swift-system,
-# built from the swift-system checkout as private modules.
+# built from the swift-system checkout as the module `_SwiftInternalSystem`.
 option(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING
   "Enable the experimental io_uring backend of AsyncIO on Linux"
   FALSE)
@@ -1620,27 +1629,24 @@ if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND
   set(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING FALSE)
 endif()
 
-# The io_uring backend needs the socket support of swift-system
-# (`SystemSockets`), which isn't in a swift-system release yet: it's
-# https://github.com/apple/swift-system/pull/403. The backend also uses the
-# `sendMessage` and `receiveMessage` requests of a1abc501b, which is on top of
-# that PR on the `fb-io-uring-udp-messages` branch that the package depends on.
-# update-checkout pins swift-system 1.8.1, so until a release has them and the
-# pin is bumped, the backend only builds with a swift-system checkout that has
-# them.
+# The io_uring backend needs `_SwiftInternalSystem` and
+# `_SwiftInternalSystemSockets`, whose `SystemSockets` sources aren't in a
+# swift-system release yet: https://github.com/apple/swift-system/pull/403,
+# with the `sendMessage` and `receiveMessage` requests of a1abc501b, on the
+# `fb-io-uring-udp-messages` branch that the package depends on. update-checkout
+# pins swift-system 1.8.1, so the backend needs a checkout of that branch.
 if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING)
-  if(IS_DIRECTORY "${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE}/Sources/SystemSockets")
-    set(_platform_executors_swift_system_status
-      "${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE} has it")
-  else()
-    set(_platform_executors_swift_system_status
-      "${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE} doesn't have it (no Sources/SystemSockets), so the build will fail")
+  set(_swift_internal_system_problem "${SWIFT_INTERNAL_SYSTEM_SOURCE_PROBLEM}")
+  if(NOT _swift_internal_system_problem)
+    set(_swift_internal_system_problem "${SWIFT_INTERNAL_SYSTEM_SOCKETS_SOURCE_PROBLEM}")
   endif()
-  message(WARNING "The experimental io_uring backend of AsyncIO "
-    "needs the socket support of swift-system from "
-    "https://github.com/apple/swift-system/pull/403, which isn't in the "
-    "swift-system version that update-checkout pins yet: "
-    "${_platform_executors_swift_system_status}.")
+  if(_swift_internal_system_problem)
+    message(FATAL_ERROR "The experimental io_uring backend of AsyncIO "
+      "(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING) needs "
+      "_SwiftInternalSystem and _SwiftInternalSystemSockets, but "
+      "${_swift_internal_system_problem}. Check out the "
+      "fb-io-uring-udp-messages branch of swift-system.")
+  endif()
 endif()
 
 # Build the shared internal modules when a library that uses them is built.
@@ -1648,6 +1654,8 @@ set(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS FALSE)
 if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS OR SWIFT_ENABLE_ASYNC_IO)
   set(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS TRUE)
 endif()
+set(SWIFT_BUILD_SWIFT_INTERNAL_SYSTEM
+  ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING})
 
 if(SWIFT_PARALLEL_LINK_JOBS)
   if(NOT CMAKE_MAKE_PROGRAM MATCHES "ninja")
@@ -1751,6 +1759,7 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Async I/O (non-Apple):              ${SWIFT_ENABLE_ASYNC_IO}")
   message(STATUS "Async I/O (io_uring):               ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING}")
   message(STATUS "Internal Collections:               ${SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS}")
+  message(STATUS "Internal System:                    ${SWIFT_BUILD_SWIFT_INTERNAL_SYSTEM}")
   message(STATUS "Pointer Bounds Support:             ${SWIFT_ENABLE_EXPERIMENTAL_POINTER_BOUNDS}")
   message(STATUS "Runtime Support:                    ${SWIFT_ENABLE_RUNTIME_MODULE}")
   message(STATUS "C++ Interop Support:                ${SWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP}")
@@ -2070,6 +2079,12 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
         list(APPEND supplemental_options
           -DSwiftInternalCollections_SWIFT_COLLECTIONS_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE})
       endif()
+      if(SWIFT_BUILD_SWIFT_INTERNAL_SYSTEM AND
+         sdk IN_LIST SWIFT_INTERNAL_SYSTEM_SDKS)
+        string(APPEND runtimes_to_enable |SwiftInternalSystem)
+        list(APPEND supplemental_options
+          -DSwiftInternalSystem_SWIFT_SYSTEM_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE})
+      endif()
       if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
         set(_platform_executors_sdks ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
         if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
@@ -2078,9 +2093,7 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
           if(SWIFT_ENABLE_ASYNC_IO)
             string(APPEND runtimes_to_enable |AsyncIO)
             if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND sdk STREQUAL "LINUX")
-              list(APPEND supplemental_options
-                -DSwiftAsyncIO_ENABLE_IO_URING:BOOL=YES
-                -DSwiftAsyncIO_SWIFT_SYSTEM_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE})
+              list(APPEND supplemental_options -DSwiftAsyncIO_ENABLE_IO_URING:BOOL=YES)
             endif()
           endif()
         endif()
