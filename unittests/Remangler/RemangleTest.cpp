@@ -287,12 +287,25 @@ static std::string sharedPairArgument(const char *Signature, unsigned Depth) {
 
 TEST(TestSwiftRemangler, SharedSubtreesWalkedOnce) {
   using namespace swift::Demangle;
+  using Kind = swift::Demangle::Node::Kind;
 
   // Looking for opaque return types to parent walks the function's type. That
   // walk must not expand a subtree once per path to it, or this short name
   // takes 2^64 steps to demangle.
   Demangler Dem;
   ASSERT_NE(Dem.demangleSymbol(sharedPairArgument("1fyy", 64)), nullptr);
+
+  // The opaque return type of a function with such a parameter still gets its
+  // parent.
+  Demangler OpaqueDem;
+  NodePointer Opaque = OpaqueDem.demangleSymbol(sharedPairArgument("1gyQr", 64));
+  ASSERT_NE(Opaque, nullptr);
+  // Global > Function > Type > FunctionType > ReturnType > Type >
+  // OpaqueReturnType. Bound the search: an unbounded one walks every path.
+  NodePointer Result = Opaque->findByKind(Kind::OpaqueReturnType, 6);
+  ASSERT_NE(Result, nullptr);
+  ASSERT_TRUE(Result->hasChildren());
+  ASSERT_EQ(Result->getLastChild()->getKind(), Kind::OpaqueReturnTypeParent);
 }
 
 TEST(TestSwiftRemangler, DeepTypeTreeWalk) {
@@ -317,4 +330,20 @@ TEST(TestSwiftRemangler, DeepTypeTreeWalk) {
   DeepOpaque += "F";
   Demangler OpaqueDem;
   ASSERT_EQ(OpaqueDem.demangleSymbol(DeepOpaque), nullptr);
+}
+
+TEST(TestSwiftRemangler, RemangleSharedSubtrees) {
+  using namespace swift::Demangle;
+
+  // Remangling hashes each shared subtree once and doesn't compare a subtree
+  // with itself node by node, even when the subtrees outnumber the slots of
+  // the remangler's hash table. Demangling this name remangles the function
+  // to parent its opaque return type, and remangling it again round-trips.
+  std::string Mangled = sharedPairArgument("1gyQr", 250);
+  Demangler Dem;
+  NodePointer Node = Dem.demangleSymbol(Mangled);
+  ASSERT_NE(Node, nullptr);
+  auto Remangled = mangleNode(Node);
+  ASSERT_TRUE(Remangled.isSuccess());
+  ASSERT_EQ(Remangled.result(), Mangled);
 }

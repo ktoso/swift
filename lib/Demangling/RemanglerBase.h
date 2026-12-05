@@ -156,6 +156,12 @@ protected:
   static const size_t HashHashMaxProbes = 8;
   SubstitutionEntry HashHash[HashHashCapacity] = {};
 
+  // The "overflow" for HashHash, for nodes whose probe sequence was full when
+  // they were hashed, so that no node's hash is ever computed twice. Keyed by
+  // the node's address, with the low bit set if it is treated as an
+  // identifier.
+  std::unordered_map<uintptr_t, size_t> OverflowHashHash;
+
   // An efficient hash-map implementation in the spirit of llvm's SmallPtrSet:
   // The first 16 substitutions are stored in an inline-allocated array to avoid
   // malloc calls in the common case.

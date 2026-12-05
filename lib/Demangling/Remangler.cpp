@@ -63,6 +63,12 @@ bool SubstitutionEntry::deepEquals(Node *lhs, Node *rhs,
   if (depth > MaxSubstitutionEntryDepth)
     return false;
 
+  // Substitutions share nodes, so the two sides are often the same subtree.
+  // Comparing it with itself node by node would walk every path through it,
+  // which is exponential in the size of the mangled name.
+  if (lhs == rhs)
+    return true;
+
   if (!lhs->isSimilarTo(rhs))
     return false;
 
@@ -158,22 +164,40 @@ SubstitutionEntry RemanglerBase::entryForNode(Node *node,
   // Use linear probing with a limit
   for (size_t n = 0; n < HashHashMaxProbes; ++n) {
     const size_t ndx = (hash + n) & (HashHashCapacity - 1);
-    SubstitutionEntry entry = HashHash[ndx];
-
-    if (entry.isEmpty()) {
-      size_t entryHash = hashForNode(node, treatAsIdentifier, depth);
-      entry.setNode(node, treatAsIdentifier, entryHash);
-      HashHash[ndx] = entry;
+    const SubstitutionEntry &entry = HashHash[ndx];
+    if (entry.isEmpty())
+      break;
+    if (entry.matches(node, treatAsIdentifier))
       return entry;
-    } else if (entry.matches(node, treatAsIdentifier)) {
+  }
+
+  // A node whose probe sequence was full when it was hashed is in the overflow
+  // map instead.
+  static_assert(alignof(Node) > 1, "the overflow key uses the low bit");
+  const uintptr_t key = reinterpret_cast<uintptr_t>(node) |
+                        (treatAsIdentifier ? 1 : 0);
+  SubstitutionEntry entry;
+  auto found = OverflowHashHash.find(key);
+  if (found != OverflowHashHash.end()) {
+    entry.setNode(node, treatAsIdentifier, found->second);
+    return entry;
+  }
+
+  size_t entryHash = hashForNode(node, treatAsIdentifier, depth);
+  entry.setNode(node, treatAsIdentifier, entryHash);
+
+  // Hashing the subtree may have filled slots, so probe again. Never evict an
+  // entry: substitutions share nodes, so a node can be reachable along
+  // exponentially many paths, and an evicted node would be hashed again on
+  // each of them.
+  for (size_t n = 0; n < HashHashMaxProbes; ++n) {
+    const size_t ndx = (hash + n) & (HashHashCapacity - 1);
+    if (HashHash[ndx].isEmpty()) {
+      HashHash[ndx] = entry;
       return entry;
     }
   }
-
-  // Hash table is full at this hash value
-  SubstitutionEntry entry;
-  size_t entryHash = hashForNode(node, treatAsIdentifier, depth);
-  entry.setNode(node, treatAsIdentifier, entryHash);
+  OverflowHashHash.insert({key, entryHash});
   return entry;
 }
 
