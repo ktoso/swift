@@ -131,7 +131,7 @@ if(NOT BUILD_SHARED_LIBS)
   # Explicitly autolink the private collections module, because it is only
   # imported with `internal import`.
   target_compile_options(swiftAsyncIO PRIVATE
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsCollections>")
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalCollections>")
 endif()
 # The experimental io_uring backend, the `ExperimentalIOUring` trait of the
 # package. It imports `SystemPackage` and `SystemSockets` of swift-system, which
@@ -157,7 +157,7 @@ endif()
 target_link_libraries(swiftAsyncIO PRIVATE
   swift_AsyncIOCShims
   swiftPlatformExecutors
-  swift_PlatformExecutorsCollections
+  swift_SwiftInternalCollections
   swiftSynchronization
   swiftCore
   swift_Concurrency

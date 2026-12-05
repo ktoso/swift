@@ -51,7 +51,7 @@ for filename in os.listdir(sdk_overlay_dir):
         "CompatibilitySpan",
         # Private modules of `PlatformExecutors`, built without library
         # evolution and without a module interface.
-        "_PlatformExecutorsCollections",
+        "_SwiftInternalCollections",
         "_PlatformExecutorsSystem",
         "_PlatformExecutorsSystemSockets",
     ]:

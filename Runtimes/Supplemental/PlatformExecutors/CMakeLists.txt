@@ -31,7 +31,7 @@ set(${PROJECT_NAME}_SWIFTC_SOURCE_DIR
   "${PROJECT_SOURCE_DIR}/../../../"
   CACHE FILEPATH "Path to the root source directory of the Swift compiler")
 
-# `_PlatformExecutorsCollections` is built in place from the swift-collections
+# `_SwiftInternalCollections` is built in place from the swift-collections
 # checkout, like swift-foundation builds `_FoundationCollections`.
 set(${PROJECT_NAME}_SWIFT_COLLECTIONS_SOURCE_DIR
   "${${PROJECT_NAME}_SWIFTC_SOURCE_DIR}/../swift-collections"
@@ -39,6 +39,9 @@ set(${PROJECT_NAME}_SWIFT_COLLECTIONS_SOURCE_DIR
 if(NOT IS_DIRECTORY "${${PROJECT_NAME}_SWIFT_COLLECTIONS_SOURCE_DIR}/Sources/BasicContainers")
   message(FATAL_ERROR "Swift PlatformExecutors needs the swift-collections checkout, which is not at ${${PROJECT_NAME}_SWIFT_COLLECTIONS_SOURCE_DIR}")
 endif()
+
+# What `_SwiftInternalCollections` contains and which modules may import it.
+include(SwiftInternalModules)
 
 # Hook point for vendor-specific extensions to the build system
 # Allowed extension points:
@@ -73,7 +76,7 @@ option(${PROJECT_NAME}_ENABLE_PRESPECIALIZATION "Enable generic metadata prespec
   ${SwiftCore_ENABLE_PRESPECIALIZATION})
 
 # `-enable-library-evolution` is only passed to `PlatformExecutors`, because
-# `_PlatformExecutorsCollections` is built without library evolution.
+# `_SwiftInternalCollections` is built without library evolution.
 add_compile_options(
   $<$<COMPILE_LANGUAGE:Swift>:-explicit-module-build>
   $<$<COMPILE_LANGUAGE:Swift>:-nostdlibimport>
@@ -98,5 +101,5 @@ add_link_options($<$<PLATFORM_ID:Windows>:LINKER:/WX>)
 # Ensure all symbols are fully resolved on Linux
 add_link_options($<$<PLATFORM_ID:Android,Linux>:LINKER:-z,defs>)
 
-add_subdirectory(_PlatformExecutorsCollections)
+add_subdirectory(_SwiftInternalCollections)
 add_subdirectory(PlatformExecutors)

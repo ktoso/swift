@@ -828,6 +828,22 @@ option(SWIFT_ENABLE_VOLATILE
   "Enable build of the Swift Volatile module"
   FALSE)
 
+# The shared internal modules `_SwiftInternalCollections` and
+# `_SwiftInternalSystem`, built from the swift-collections and swift-system
+# checkouts for the libraries of the toolchain that use them. See
+# Runtimes/cmake/modules/SwiftInternalModules.cmake. They are only built for
+# the platforms other than the Apple platforms, where their clients are.
+include("${CMAKE_CURRENT_SOURCE_DIR}/Runtimes/cmake/modules/SwiftInternalModules.cmake")
+set(SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-collections"
+  CACHE PATH "Path to the swift-collections checkout")
+set(SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-system"
+  CACHE PATH "Path to the swift-system checkout")
+# The platforms of the clients: `PlatformExecutors` and `AsyncIO` for
+# `_SwiftInternalCollections`.
+set(SWIFT_INTERNAL_COLLECTIONS_SDKS ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
+
 option(SWIFT_ENABLE_PLATFORM_EXECUTORS
   "Enable build of the platform executors modules"
   FALSE)
@@ -836,8 +852,7 @@ option(SWIFT_ENABLE_PLATFORM_EXECUTORS
 # swift-platform-executors checkout:
 # - `PlatformExecutors`, the executors, for the platforms other than the Apple
 #   platforms. It uses containers of swift-collections, built from the
-#   swift-collections checkout as the private module
-#   `_PlatformExecutorsCollections`.
+#   swift-collections checkout as the module `_SwiftInternalCollections`.
 # - With SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO, the experimental I/O:
 #   `AsyncIO`, the protocols and vocabulary types of the executor I/O
 #   interfaces and their implementations, for the platforms that have
@@ -849,9 +864,6 @@ option(SWIFT_ENABLE_PLATFORM_EXECUTORS
 set(SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/../swift-platform-executors"
   CACHE PATH "Path to the swift-platform-executors checkout")
-set(SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE
-  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-collections"
-  CACHE PATH "Path to the swift-collections checkout")
 if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND
    NOT IS_DIRECTORY "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/AsyncIO")
   message(STATUS "Not building the platform executors modules: "
@@ -896,9 +908,6 @@ endif()
 option(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING
   "Enable the experimental io_uring backend of AsyncIO on Linux"
   FALSE)
-set(SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE
-  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-system"
-  CACHE PATH "Path to the swift-system checkout")
 if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND
    NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
   message(STATUS "Not building the io_uring backend of AsyncIO: "

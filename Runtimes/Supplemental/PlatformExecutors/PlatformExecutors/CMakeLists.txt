@@ -99,7 +99,7 @@ if(NOT BUILD_SHARED_LIBS)
   # Explicitly autolink the private collections module, because it is only
   # imported with `internal import`.
   target_compile_options(swiftPlatformExecutors PRIVATE
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsCollections>")
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalCollections>")
 endif()
 # For the libraries that import the module from another project, such as
 # `AsyncIO`. The interface of the export has the installed binary module,
@@ -109,7 +109,7 @@ target_include_directories(swiftPlatformExecutors INTERFACE
   "$<$<COMPILE_LANGUAGE:Swift>:$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${SwiftCore_INSTALL_SWIFTMODULEDIR}>>")
 target_link_libraries(swiftPlatformExecutors PRIVATE
   swift_PlatformExecutorsCShims
-  swift_PlatformExecutorsCollections
+  swift_SwiftInternalCollections
   swiftSynchronization
   swiftCore
   swift_Concurrency
@@ -129,7 +129,7 @@ emit_swift_interface(swiftPlatformExecutors)
 install_swift_interface(swiftPlatformExecutors)
 
 # Inter-project install info, for `AsyncIO`, which uses the `package`
-# declarations of the module, and imports `_PlatformExecutorsCollections`.
+# declarations of the module, and imports `_SwiftInternalCollections`.
 export(EXPORT SwiftPlatformExecutorsTargets
   FILE "cmake/SwiftPlatformExecutors/SwiftPlatformExecutorsTargets.cmake")
 install(EXPORT SwiftPlatformExecutorsTargets

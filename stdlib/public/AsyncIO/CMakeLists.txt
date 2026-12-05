@@ -60,10 +60,10 @@ set(swift_async_io_compile_flags
   -Xcc -fmodule-map-file=${SWIFTLIB_DIR}/_PlatformExecutorsCShims/module.modulemap)
 
 if(SWIFT_BUILD_STATIC_STDLIB)
-  # Explicitly autolink the private collections module, because it is only
+  # Explicitly autolink `_SwiftInternalCollections`, because it is only
   # imported with `internal import`.
   list(APPEND swift_async_io_compile_flags
-    -Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsCollections)
+    -Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalCollections)
 endif()
 
 # The experimental io_uring backend on Linux, the `ExperimentalIOUring` trait of
@@ -92,14 +92,14 @@ endif()
 add_swift_target_library(swiftAsyncIO ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
   ${ASYNC_IO_SOURCES}
 
-  SWIFT_MODULE_DEPENDS PlatformExecutors _PlatformExecutorsCollections _Concurrency Synchronization
+  SWIFT_MODULE_DEPENDS PlatformExecutors _SwiftInternalCollections _Concurrency Synchronization
   SWIFT_MODULE_DEPENDS_ANDROID Android
   SWIFT_MODULE_DEPENDS_LINUX Glibc ${swift_async_io_linux_module_depends}
   SWIFT_MODULE_DEPENDS_LINUX_STATIC Musl
   SWIFT_MODULE_DEPENDS_FREEBSD Glibc
   SWIFT_MODULE_DEPENDS_WINDOWS CRT WinSDK
 
-  LINK_LIBRARIES swiftCore swiftPlatformExecutors swift_PlatformExecutorsCollections
+  LINK_LIBRARIES swiftCore swiftPlatformExecutors swift_SwiftInternalCollections
 
   C_COMPILE_FLAGS
     -D_GNU_SOURCE
