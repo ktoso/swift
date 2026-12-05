@@ -1675,38 +1675,120 @@ NodePointer Demangler::demangleExtensionContext() {
   return Ext;
 }
 
+namespace {
+/// The set of nodes a walk over a demangled tree has already expanded.
+///
+/// Substitutions share nodes, so a demangled tree is really a DAG, and a short
+/// mangled name can reach one subtree along exponentially many paths. Expanding
+/// each node only once keeps a walk linear in the size of the tree's DAG. The
+/// slots are allocated on the demangler's arena.
+class ExpandedNodeSet {
+  NodeFactory &Factory;
+  Node **Slots = nullptr;
+  size_t Capacity = 0; // Zero or a power of two.
+  size_t Count = 0;
+
+  static size_t hash(Node *node) {
+    uintptr_t bits = reinterpret_cast<uintptr_t>(node) / alignof(Node);
+    return size_t(bits ^ (bits >> 9));
+  }
+
+  static void insertNew(Node **slots, size_t capacity, Node *node) {
+    size_t mask = capacity - 1;
+    size_t i = hash(node) & mask;
+    while (slots[i])
+      i = (i + 1) & mask;
+    slots[i] = node;
+  }
+
+  void grow() {
+    size_t newCapacity = Capacity ? Capacity * 2 : 64;
+    Node **newSlots = Factory.Allocate<Node *>(newCapacity);
+    for (size_t i = 0; i < newCapacity; ++i)
+      newSlots[i] = nullptr;
+    for (size_t i = 0; i < Capacity; ++i)
+      if (Slots[i])
+        insertNew(newSlots, newCapacity, Slots[i]);
+    Slots = newSlots;
+    Capacity = newCapacity;
+  }
+
+public:
+  explicit ExpandedNodeSet(NodeFactory &Factory) : Factory(Factory) {}
+
+  /// Add \p node to the set. Returns false if it already was a member.
+  bool insert(Node *node) {
+    if (Capacity) {
+      size_t mask = Capacity - 1;
+      for (size_t i = hash(node) & mask; Slots[i]; i = (i + 1) & mask) {
+        if (Slots[i] == node)
+          return false;
+      }
+    }
+    // Keep the load factor at most one half, so probe sequences stay short.
+    if (2 * (Count + 1) > Capacity)
+      grow();
+    insertNew(Slots, Capacity, node);
+    ++Count;
+    return true;
+  }
+};
+} // end anonymous namespace
+
 /// Associate any \c OpaqueReturnType nodes with the declaration whose opaque
 /// return type they refer back to.
 /// Implementation for \c setParentForOpaqueReturnTypeNodes. Don't invoke
 /// directly.
-static void setParentForOpaqueReturnTypeNodesImpl(
-    Demangler &D, Node &visitedNode,
-    llvm::function_ref<StringRef()> getParentID) {
-  if (visitedNode.getKind() == Node::Kind::OpaqueReturnType) {
-    // If this node is not already parented, parent it.
-    if (visitedNode.hasChildren() && visitedNode.getLastChild()->getKind() ==
-                                         Node::Kind::OpaqueReturnTypeParent) {
-      return;
+///
+/// The tree is as deep as the mangled name nests it, so walk it with a worklist
+/// rather than recursion. Returns false if the walk could not be completed or
+/// \p getParentID failed, which it signals by returning an empty string.
+static bool setParentForOpaqueReturnTypeNodesImpl(
+    Demangler &D, Node &root, llvm::function_ref<StringRef()> getParentID) {
+  ExpandedNodeSet expanded(D);
+  Vector<Node *> worklist(D, 16);
+  worklist.push_back(&root, D);
+
+  while (!worklist.empty()) {
+    Node *visitedNode = worklist.pop_back_val();
+
+    if (visitedNode->getKind() == Node::Kind::OpaqueReturnType) {
+      // If this node is not already parented, parent it.
+      if (visitedNode->hasChildren() &&
+          visitedNode->getLastChild()->getKind() ==
+              Node::Kind::OpaqueReturnTypeParent) {
+        continue;
+      }
+      StringRef parentID = getParentID();
+      if (parentID.empty())
+        return false;
+      visitedNode->addChild(
+          D.createNode(Node::Kind::OpaqueReturnTypeParent, parentID), D);
+      continue;
     }
-    visitedNode.addChild(D.createNode(Node::Kind::OpaqueReturnTypeParent,
-                                      StringRef(getParentID())),
-                         D);
-    return;
+
+    // If this node is one that may in turn define its own opaque return type,
+    // don't descend into it, since any opaque return type nodes underneath
+    // would refer to the nested declaration rather than the one we're looking
+    // at.
+    if (visitedNode->getKind() == Node::Kind::Function ||
+        visitedNode->getKind() == Node::Kind::Variable ||
+        visitedNode->getKind() == Node::Kind::Subscript) {
+      continue;
+    }
+
+    // A subtree reached again through a substitution was already walked.
+    if (!visitedNode->hasChildren() || !expanded.insert(visitedNode))
+      continue;
+
+    for (Node *child : *visitedNode) {
+      assert(child);
+      worklist.push_back(child, D);
+    }
   }
 
-  // If this node is one that may in turn define its own opaque return type,
-  // stop recursion, since any opaque return type nodes underneath would refer
-  // to the nested declaration rather than the one we're looking at.
-  if (visitedNode.getKind() == Node::Kind::Function ||
-      visitedNode.getKind() == Node::Kind::Variable ||
-      visitedNode.getKind() == Node::Kind::Subscript) {
-    return;
-  }
-
-  for (Node *child : visitedNode) {
-    assert(child);
-    setParentForOpaqueReturnTypeNodesImpl(D, *child, getParentID);
-  }
+  // Growing the worklist can fail, which leaves part of the tree unwalked.
+  return !D.isTooComplex();
 }
 
 /// Associate any \c OpaqueReturnType nodes with the declaration whose opaque
@@ -1717,14 +1799,20 @@ static Node *setParentForOpaqueReturnTypeNodes(Demangler &D, Node *parent,
   if (!parent || !visitedNode)
     return nullptr;
   std::string parentID;
-  setParentForOpaqueReturnTypeNodesImpl(D, *visitedNode, [&] {
-    if (!parentID.empty())
-      return StringRef(parentID);
-    const auto mangleResult = mangleNode(parent, Flavor);
-    assert(mangleResult.isSuccess());
-    parentID = mangleResult.result();
-    return StringRef(parentID);
-  });
+  bool walked =
+      setParentForOpaqueReturnTypeNodesImpl(D, *visitedNode, [&]() -> StringRef {
+        if (parentID.empty()) {
+          // A declaration too deeply nested or too complex to remangle has no
+          // parent ID to give its opaque return types, so the demangling fails.
+          const auto mangleResult = mangleNode(parent, Flavor);
+          if (!mangleResult.isSuccess())
+            return StringRef();
+          parentID = mangleResult.result();
+        }
+        return StringRef(parentID);
+      });
+  if (!walked)
+    return nullptr;
   return parent;
 }
 

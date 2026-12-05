@@ -259,3 +259,62 @@ TEST(TestSwiftRemangler, LoweredNestingDepthLimit) {
   Demangler DefaultDem;
   ASSERT_NE(DefaultDem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
 }
+
+/// A substitution reference to the \p Index'th substitution.
+static std::string substitutionRef(unsigned Index) {
+  if (Index < 26)
+    return std::string("A") + char('A' + Index);
+  if (Index == 26)
+    return "A_";
+  return "A" + std::to_string(Index - 27) + "_";
+}
+
+/// A mangled name for a function taking a `T(Depth)`, where `T(0)` is `Int` and
+/// `T(k)` is `Pair<T(k-1), T(k-1)>`. Each level refers back to the one inside
+/// it with a substitution, so the name grows linearly with \p Depth while the
+/// demangled tree, a DAG, has 2^Depth paths to its leaves. \p Signature names
+/// the function and its result: `1fyy` returns `()`, `1gyQr` returns `some P`.
+static std::string sharedPairArgument(const char *Signature, unsigned Depth) {
+  std::string Mangled = std::string("$s4main") + Signature + "AA4PairV";
+  for (unsigned I = 1; I < Depth; ++I)
+    Mangled += "yAD";
+  Mangled += "yS2iG";
+  for (unsigned I = 0; I + 1 < Depth; ++I)
+    Mangled += substitutionRef(4 + I) + "G";
+  Mangled += "F";
+  return Mangled;
+}
+
+TEST(TestSwiftRemangler, SharedSubtreesWalkedOnce) {
+  using namespace swift::Demangle;
+
+  // Looking for opaque return types to parent walks the function's type. That
+  // walk must not expand a subtree once per path to it, or this short name
+  // takes 2^64 steps to demangle.
+  Demangler Dem;
+  ASSERT_NE(Dem.demangleSymbol(sharedPairArgument("1fyy", 64)), nullptr);
+}
+
+TEST(TestSwiftRemangler, DeepTypeTreeWalk) {
+  using namespace swift::Demangle;
+
+  // Every `Sg` wraps the parameter type in another Optional, a few tree levels
+  // deeper each time. Walking the function's type for opaque return types must
+  // not recurse once per level.
+  std::string Deep = "$s4main1fyySi";
+  for (unsigned I = 0; I < 100000; ++I)
+    Deep += "Sg";
+  Deep += "F";
+  Demangler Dem;
+  ASSERT_NE(Dem.demangleSymbol(Deep), nullptr);
+
+  // An opaque return type's parent is the remangled function, and a function
+  // nested too deeply to remangle has none. The demangling fails rather than
+  // leaving the opaque return type without a parent.
+  std::string DeepOpaque = "$s4main1fyQrSi";
+  for (unsigned I = 0; I < 1000; ++I)
+    DeepOpaque += "Sg";
+  DeepOpaque += "F";
+  Demangler OpaqueDem;
+  ASSERT_EQ(OpaqueDem.demangleSymbol(DeepOpaque), nullptr);
+}
