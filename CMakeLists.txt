@@ -840,6 +840,9 @@ set(SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE
 set(SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE
   "${CMAKE_CURRENT_SOURCE_DIR}/../swift-system"
   CACHE PATH "Path to the swift-system checkout")
+swift_internal_modules_check_checkout("${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE}"
+  SWIFT_INTERNAL_COLLECTIONS_SOURCE_PROBLEM
+  PATHS ${SwiftInternalCollections_REQUIRED_PATHS})
 # The platforms of the clients: `PlatformExecutors` and `AsyncIO` for
 # `_SwiftInternalCollections`.
 set(SWIFT_INTERNAL_COLLECTIONS_SDKS ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
@@ -878,10 +881,9 @@ if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND NOT SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY
 endif()
 set(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS ${SWIFT_ENABLE_PLATFORM_EXECUTORS})
 if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
-   NOT IS_DIRECTORY "${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE}/Sources/BasicContainers")
-  message(STATUS "Not building PlatformExecutors: "
-    "${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE}/Sources/BasicContainers "
-    "does not exist")
+   SWIFT_INTERNAL_COLLECTIONS_SOURCE_PROBLEM)
+  message(STATUS "Not building PlatformExecutors: it needs "
+    "_SwiftInternalCollections, and ${SWIFT_INTERNAL_COLLECTIONS_SOURCE_PROBLEM}")
   set(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS FALSE)
 endif()
 if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND NOT SWIFT_ENABLE_SYNCHRONIZATION)
@@ -1641,6 +1643,12 @@ if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING)
     "${_platform_executors_swift_system_status}.")
 endif()
 
+# Build the shared internal modules when a library that uses them is built.
+set(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS FALSE)
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS OR SWIFT_ENABLE_ASYNC_IO)
+  set(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS TRUE)
+endif()
+
 if(SWIFT_PARALLEL_LINK_JOBS)
   if(NOT CMAKE_MAKE_PROGRAM MATCHES "ninja")
     message(WARNING "Job pooling is only available with Ninja generators.")
@@ -1742,6 +1750,7 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Default Executors (non-Apple):      ${SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE}")
   message(STATUS "Async I/O (non-Apple):              ${SWIFT_ENABLE_ASYNC_IO}")
   message(STATUS "Async I/O (io_uring):               ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING}")
+  message(STATUS "Internal Collections:               ${SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS}")
   message(STATUS "Pointer Bounds Support:             ${SWIFT_ENABLE_EXPERIMENTAL_POINTER_BOUNDS}")
   message(STATUS "Runtime Support:                    ${SWIFT_ENABLE_RUNTIME_MODULE}")
   message(STATUS "C++ Interop Support:                ${SWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP}")
@@ -2054,18 +2063,22 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
           -DCMAKE_OSX_SYSROOT:PATH=${SWIFT_SDK_${sdk}_ARCH_${arch}_PATH})
 
       set(runtimes_to_enable StringProcessing|Synchronization|Distributed|Observation)
-      set(platform_executors_options)
+      set(supplemental_options)
+      if(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS AND
+         sdk IN_LIST SWIFT_INTERNAL_COLLECTIONS_SDKS)
+        string(APPEND runtimes_to_enable |SwiftInternalCollections)
+        list(APPEND supplemental_options
+          -DSwiftInternalCollections_SWIFT_COLLECTIONS_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE})
+      endif()
       if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
         set(_platform_executors_sdks ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
         if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
            sdk IN_LIST _platform_executors_sdks)
           string(APPEND runtimes_to_enable |PlatformExecutors)
-          list(APPEND platform_executors_options
-            -DSwiftPlatformExecutors_SWIFT_COLLECTIONS_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE})
           if(SWIFT_ENABLE_ASYNC_IO)
             string(APPEND runtimes_to_enable |AsyncIO)
             if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND sdk STREQUAL "LINUX")
-              list(APPEND platform_executors_options
+              list(APPEND supplemental_options
                 -DSwiftAsyncIO_ENABLE_IO_URING:BOOL=YES
                 -DSwiftAsyncIO_SWIFT_SYSTEM_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE})
             endif()
@@ -2085,7 +2098,7 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
         BUILD_ALWAYS 1
         CMAKE_ARGS
           -DSwift_ENABLE_RUNTIMES=${runtimes_to_enable}
-          ${platform_executors_options}
+          ${supplemental_options}
           -DBUILD_SHARED_LIBS=YES
           -DCMAKE_Swift_COMPILER_WORKS:BOOLEAN=YES
           -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}

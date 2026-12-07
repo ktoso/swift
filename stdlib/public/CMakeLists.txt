@@ -485,9 +485,13 @@ if(SWIFT_BUILD_STDLIB AND NOT SWIFT_STDLIB_BUILD_ONLY_CORE_MODULES)
     add_subdirectory(Volatile)
   endif()
 
+  # The shared internal modules, before the libraries that use them.
+  if(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS)
+    add_subdirectory(_SwiftInternalCollections)
+  endif()
+
   if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
     if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
-      add_subdirectory(_SwiftInternalCollections)
       add_subdirectory(PlatformExecutors)
       if(SWIFT_ENABLE_ASYNC_IO)
         # swift-system is only needed for the `ExperimentalIOUring` trait of
