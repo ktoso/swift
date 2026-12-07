@@ -281,6 +281,10 @@ function(setup_lit_args ARGS_VAR_OUT tested_sdk test_results_dir resource_dir_ov
     list(APPEND swift_lit_args_result "--param" "platform_executors")
   endif()
 
+  if(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS)
+    list(APPEND swift_lit_args_result "--param" "swift_internal_collections")
+  endif()
+
   if(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE)
     list(APPEND swift_lit_args_result "--param" "default_executors")
   endif()
@@ -372,6 +376,7 @@ normalize_boolean_spelling(SWIFT_BUILD_SWIFT_SYNTAX)
 normalize_boolean_spelling(SWIFT_ENABLE_WASM_PLUGINS)
 normalize_boolean_spelling(SWIFT_ENABLE_SYNCHRONIZATION)
 normalize_boolean_spelling(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
+normalize_boolean_spelling(SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS)
 normalize_boolean_spelling(SWIFT_ENABLE_ASYNC_IO)
 normalize_boolean_spelling(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING)
 normalize_boolean_spelling(SWIFT_ENABLE_VOLATILE)

@@ -1,0 +1,6 @@
+// Fails when a module of the SDK mentions an internal module in its interface,
+// which means that it imports it with `public import` or `@_exported import`.
+// The `// swift-module-flags:` line is skipped, it lists `-allowable-client`.
+// REQUIRES: platform_executors, OS=linux-gnu
+// RUN: ls %platform-module-dir/PlatformExecutors.swiftmodule/%module-target-triple.swiftinterface
+// RUN: not grep -rl -e '^[^/].*import _SwiftInternal' --include=*.swiftinterface %platform-module-dir

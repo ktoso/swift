@@ -175,6 +175,8 @@ if "@SWIFT_ENABLE_SYNCHRONIZATION@" == "TRUE":
     config.available_features.add('synchronization')
 if "@SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS@" == "TRUE":
     config.available_features.add('platform_executors')
+if "@SWIFT_BUILD_SWIFT_INTERNAL_COLLECTIONS@" == "TRUE":
+    config.available_features.add('swift_internal_collections')
 if "@SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE@" == "TRUE":
     config.available_features.add('default_executors')
 if "@SWIFT_ENABLE_ASYNC_IO@" == "TRUE":
