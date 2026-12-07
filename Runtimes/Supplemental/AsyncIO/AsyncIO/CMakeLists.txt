@@ -128,10 +128,12 @@ foreach(mapping ${_platform_executors_availability})
     "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -define-availability -Xfrontend \"${definition}\">")
 endforeach()
 if(NOT BUILD_SHARED_LIBS)
-  # Explicitly autolink the private collections module, because it is only
-  # imported with `internal import`.
+  # Explicitly autolink `_SwiftInternalCollections`, because it is only
+  # imported with `internal import`. On Windows, the static archive has the
+  # `lib` prefix of CMAKE_STATIC_LIBRARY_PREFIX_Swift, like swift-foundation
+  # autolinks `_FoundationCollections`.
   target_compile_options(swiftAsyncIO PRIVATE
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalCollections>")
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend $<$<PLATFORM_ID:Windows>:${CMAKE_STATIC_LIBRARY_PREFIX_Swift}>swift_SwiftInternalCollections>")
 endif()
 # The experimental io_uring backend, the `ExperimentalIOUring` trait of the
 # package. It imports `SystemPackage` and `SystemSockets` of swift-system, which

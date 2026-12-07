@@ -96,10 +96,12 @@ target_compile_options(swiftPlatformExecutors PRIVATE
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias CPlatformExecutors=_PlatformExecutorsCShims>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -fmodule-map-file=${_platform_executors_c_module_dir}/module.modulemap>")
 if(NOT BUILD_SHARED_LIBS)
-  # Explicitly autolink the private collections module, because it is only
-  # imported with `internal import`.
+  # Explicitly autolink `_SwiftInternalCollections`, because it is only
+  # imported with `internal import`. On Windows, the static archive has the
+  # `lib` prefix of CMAKE_STATIC_LIBRARY_PREFIX_Swift, like swift-foundation
+  # autolinks `_FoundationCollections`.
   target_compile_options(swiftPlatformExecutors PRIVATE
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_SwiftInternalCollections>")
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend $<$<PLATFORM_ID:Windows>:${CMAKE_STATIC_LIBRARY_PREFIX_Swift}>swift_SwiftInternalCollections>")
 endif()
 # For the libraries that import the module from another project, such as
 # `AsyncIO`. The interface of the export has the installed binary module,

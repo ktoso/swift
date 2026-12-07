@@ -137,25 +137,41 @@ if(SwiftRuntime_ENABLE_runtime)
       ${COMMON_OPTIONS})
 endif()
 
+# SwiftInternalCollections
+if(SwiftRuntime_ENABLE_swiftinternalcollections)
+  set(_swift_internal_collections_options)
+  if(DEFINED SwiftInternalCollections_SWIFT_COLLECTIONS_SOURCE_DIR)
+    list(APPEND _swift_internal_collections_options
+      -DSwiftInternalCollections_SWIFT_COLLECTIONS_SOURCE_DIR=${SwiftInternalCollections_SWIFT_COLLECTIONS_SOURCE_DIR})
+  endif()
+  ExternalProject_Add(SwiftInternalCollections
+    PREFIX "SwiftInternalCollections"
+    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SwiftInternalCollections"
+    INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
+    INSTALL_COMMAND ""
+    # To ensure incremental builds work as expected
+    BUILD_ALWAYS 1
+    CMAKE_ARGS
+      ${COMMON_OPTIONS}
+      ${_swift_internal_collections_options})
+endif()
+
 # PlatformExecutors
 if(SwiftRuntime_ENABLE_platformexecutors)
-  # It uses `Synchronization`, from the tree of its build.
-  if(NOT SwiftRuntime_ENABLE_synchronization)
-    message(FATAL_ERROR "PlatformExecutors requires Synchronization")
+  # It uses `Synchronization` and `SwiftInternalCollections`, from the trees of
+  # their builds.
+  if(NOT SwiftRuntime_ENABLE_synchronization OR
+     NOT SwiftRuntime_ENABLE_swiftinternalcollections)
+    message(FATAL_ERROR "PlatformExecutors requires Synchronization and SwiftInternalCollections")
   endif()
   ExternalProject_Get_Property(Synchronization BINARY_DIR)
   set(_synchronization_binary_dir "${BINARY_DIR}")
-  set(_platform_executors_options)
-  foreach(option SWIFT_COLLECTIONS_SOURCE_DIR)
-    if(DEFINED SwiftPlatformExecutors_${option})
-      list(APPEND _platform_executors_options
-        -DSwiftPlatformExecutors_${option}=${SwiftPlatformExecutors_${option}})
-    endif()
-  endforeach()
+  ExternalProject_Get_Property(SwiftInternalCollections BINARY_DIR)
+  set(_swift_internal_collections_binary_dir "${BINARY_DIR}")
   ExternalProject_Add(PlatformExecutors
     PREFIX "PlatformExecutors"
     SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/PlatformExecutors"
-    DEPENDS Synchronization
+    DEPENDS Synchronization SwiftInternalCollections
     INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
     INSTALL_COMMAND ""
     # To ensure incremental builds work as expected
@@ -163,18 +179,22 @@ if(SwiftRuntime_ENABLE_platformexecutors)
     CMAKE_ARGS
       ${COMMON_OPTIONS}
       -DSwiftSynchronization_DIR=${_synchronization_binary_dir}/cmake/SwiftSynchronization
-      ${_platform_executors_options})
+      -DSwiftInternalCollections_DIR=${_swift_internal_collections_binary_dir}/cmake/SwiftInternalCollections)
 endif()
 
 # AsyncIO
 if(SwiftRuntime_ENABLE_asyncio)
-  # It uses `Synchronization` and `PlatformExecutors`, from the trees of their
-  # builds.
-  if(NOT SwiftRuntime_ENABLE_synchronization OR NOT SwiftRuntime_ENABLE_platformexecutors)
-    message(FATAL_ERROR "AsyncIO requires Synchronization and PlatformExecutors")
+  # It uses `Synchronization`, `SwiftInternalCollections` and
+  # `PlatformExecutors`, from the trees of their builds.
+  if(NOT SwiftRuntime_ENABLE_synchronization OR
+     NOT SwiftRuntime_ENABLE_swiftinternalcollections OR
+     NOT SwiftRuntime_ENABLE_platformexecutors)
+    message(FATAL_ERROR "AsyncIO requires Synchronization, SwiftInternalCollections and PlatformExecutors")
   endif()
   ExternalProject_Get_Property(Synchronization BINARY_DIR)
   set(_synchronization_binary_dir "${BINARY_DIR}")
+  ExternalProject_Get_Property(SwiftInternalCollections BINARY_DIR)
+  set(_swift_internal_collections_binary_dir "${BINARY_DIR}")
   ExternalProject_Get_Property(PlatformExecutors BINARY_DIR)
   set(_platform_executors_binary_dir "${BINARY_DIR}")
   set(_async_io_options)
@@ -187,7 +207,7 @@ if(SwiftRuntime_ENABLE_asyncio)
   ExternalProject_Add(AsyncIO
     PREFIX "AsyncIO"
     SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AsyncIO"
-    DEPENDS Synchronization PlatformExecutors
+    DEPENDS Synchronization SwiftInternalCollections PlatformExecutors
     INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
     INSTALL_COMMAND ""
     # To ensure incremental builds work as expected
@@ -195,6 +215,7 @@ if(SwiftRuntime_ENABLE_asyncio)
     CMAKE_ARGS
       ${COMMON_OPTIONS}
       -DSwiftSynchronization_DIR=${_synchronization_binary_dir}/cmake/SwiftSynchronization
+      -DSwiftInternalCollections_DIR=${_swift_internal_collections_binary_dir}/cmake/SwiftInternalCollections
       -DSwiftPlatformExecutors_DIR=${_platform_executors_binary_dir}/cmake/SwiftPlatformExecutors
       ${_async_io_options})
 endif()

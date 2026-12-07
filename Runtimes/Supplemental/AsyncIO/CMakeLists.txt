@@ -60,6 +60,7 @@ find_package(SwiftCore REQUIRED)
 find_package(SwiftOverlay REQUIRED)
 find_package(SwiftSynchronization REQUIRED)
 find_package(SwiftPlatformExecutors REQUIRED)
+find_package(SwiftInternalCollections REQUIRED)
 
 include(GNUInstallDirs)
 
