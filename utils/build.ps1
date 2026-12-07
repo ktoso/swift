@@ -1192,6 +1192,7 @@ enum Project {
   DynamicRuntimeModule
   DynamicStringProcessing
   DynamicSynchronization
+  DynamicSwiftInternalCollections
   DynamicPlatformExecutors
   DynamicAsyncIO
   DynamicDistributed
@@ -1206,6 +1207,7 @@ enum Project {
   StaticRuntimeModule
   StaticStringProcessing
   StaticSynchronization
+  StaticSwiftInternalCollections
   StaticPlatformExecutors
   StaticAsyncIO
   StaticDistributed
@@ -4609,6 +4611,7 @@ function Repair-WindowsSDKAssemblyManifests([Hashtable] $Platform, [string] $Run
 $SDKSupplementalRuntimes = @(
   "StringProcessing",
   "Synchronization",
+  "SwiftInternalCollections",
   "PlatformExecutors",
   "AsyncIO",
   "Distributed",
@@ -4782,13 +4785,41 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
       }
     }
 
-    # The platform executors are built from the swift-platform-executors and
-    # swift-collections checkouts, when the swift-platform-executors checkout
-    # has the `AsyncIO` target, like in the CMake build of the
-    # standard library. Resync.cmake copies the sources only in that case.
+    # `_SwiftInternalCollections`, from the swift-collections checkout, for the
+    # libraries that use it (Runtimes/cmake/modules/SwiftInternalModules.cmake).
     $PlatformExecutorsAvailable = Test-Path "$SourceCache\swift-platform-executors\Sources\AsyncIO"
+    $SwiftInternalCollectionsBuilt = $false
+    if ($SupplementalRuntimes -contains "SwiftInternalCollections" -and $PlatformExecutorsAvailable -and
+        ($SupplementalRuntimes -contains "PlatformExecutors" -or $SupplementalRuntimes -contains "AsyncIO") -and
+        (Test-Path "$SourceCache\swift-collections\Sources\BasicContainers\UniqueDictionary\UniqueDictionary.swift")) {
+      Record-OperationTime $Platform "Build-${Variant}SwiftInternalCollections" {
+        Build-CMakeProject `
+          -Src $SourceCache\swift\Runtimes\Supplemental\SwiftInternalCollections `
+          -Bin (Get-ProjectBinaryCache $Platform ([Project]"${Variant}SwiftInternalCollections")) `
+          -InstallTo "$SDKRoot\usr" `
+          -Platform $Platform `
+          -CCompiler $Compilers.GNUC `
+          -SwiftCompiler $Compilers.Swift `
+          -SwiftSDK $null `
+          -Defines ($SDKInstallDefines + @{
+            BUILD_SHARED_LIBS = $BUILD_SHARED_LIBS;
+            CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+            SWIFT_ASSEMBLY_VERSION = "$ProductVersion";
+            SWIFT_PUBLIC_KEY_TOKEN = "$WindowsSxSAssemblyPublicKeyToken";
+
+            SwiftCore_DIR    = "$RuntimeBinaryCache\cmake\SwiftCore";
+            SwiftOverlay_DIR = "$OverlayBinaryCache\cmake\SwiftOverlay";
+            SwiftInternalCollections_SWIFT_COLLECTIONS_SOURCE_DIR = "$SourceCache\swift-collections";
+          })
+      }
+      $SwiftInternalCollectionsBuilt = $true
+    }
+
+    # The platform executors are built from the swift-platform-executors
+    # checkout, when it has the `AsyncIO` target, like in the CMake build of the
+    # standard library. Resync.cmake copies the sources only in that case.
     if ($SupplementalRuntimes -contains "PlatformExecutors" -and $PlatformExecutorsAvailable -and
-        (Test-Path "$SourceCache\swift-collections\Sources\BasicContainers")) {
+        $SwiftInternalCollectionsBuilt) {
       Record-OperationTime $Platform "Build-${Variant}PlatformExecutors" {
         Build-CMakeProject `
           -Src $SourceCache\swift\Runtimes\Supplemental\PlatformExecutors `
@@ -4807,7 +4838,7 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
             SwiftCore_DIR                  = "$RuntimeBinaryCache\cmake\SwiftCore";
             SwiftOverlay_DIR               = "$OverlayBinaryCache\cmake\SwiftOverlay";
             SwiftSynchronization_DIR       = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}Synchronization"))\cmake\SwiftSynchronization";
-            SwiftPlatformExecutors_SWIFT_COLLECTIONS_SOURCE_DIR = "$SourceCache\swift-collections";
+            SwiftInternalCollections_DIR   = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}SwiftInternalCollections"))\cmake\SwiftInternalCollections";
 
             # FIXME(compnerd) this currently causes a build failure on Windows, but
             # this should be enabled when building the dynamic runtime.
@@ -4818,7 +4849,7 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
 
     # `AsyncIO` depends on `PlatformExecutors`, so it has the same conditions.
     if ($SupplementalRuntimes -contains "AsyncIO" -and $PlatformExecutorsAvailable -and
-        (Test-Path "$SourceCache\swift-collections\Sources\BasicContainers")) {
+        $SwiftInternalCollectionsBuilt) {
       Record-OperationTime $Platform "Build-${Variant}AsyncIO" {
         Build-CMakeProject `
           -Src $SourceCache\swift\Runtimes\Supplemental\AsyncIO `
@@ -4838,6 +4869,7 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
             SwiftOverlay_DIR           = "$OverlayBinaryCache\cmake\SwiftOverlay";
             SwiftSynchronization_DIR   = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}Synchronization"))\cmake\SwiftSynchronization";
             SwiftPlatformExecutors_DIR = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}PlatformExecutors"))\cmake\SwiftPlatformExecutors";
+            SwiftInternalCollections_DIR = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}SwiftInternalCollections"))\cmake\SwiftInternalCollections";
 
             # FIXME(compnerd) this currently causes a build failure on Windows, but
             # this should be enabled when building the dynamic runtime.
