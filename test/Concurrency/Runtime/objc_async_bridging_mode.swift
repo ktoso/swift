@@ -6,11 +6,6 @@
 // RUN: %target-codesign %t/objc_async_default
 // RUN: %target-run %t/objc_async_default | %FileCheck %s
 
-// Select 'task' mode (same as default):
-// RUN: %target-build-swift -target %target-swift-5.1-abi-triple -parse-as-library -module-name main -import-objc-header %S/Inputs/objc_async.h %s %t/objc_async_objc.o -o %t/objc_async_task
-// RUN: %target-codesign %t/objc_async_task
-// RUN: %target-run %t/objc_async_task | %FileCheck --check-prefix=CHECK-TASK %s
-
 // Select 'immediate' mode via upcoming feature:
 // RUN: %target-build-swift -target %target-swift-5.1-abi-triple -parse-as-library -module-name main -Xfrontend -enable-upcoming-feature -Xfrontend ObjCAsyncBridgeImmediateTask -import-objc-header %S/Inputs/objc_async.h %s %t/objc_async_objc.o -o %t/objc_async_task_immediate
 // RUN: %target-codesign %t/objc_async_task_immediate
@@ -36,11 +31,6 @@ class SwiftSubclass: MyNSInterfaceWithCallbackFunc {
 // Default mode (same as 'task'):
 // CHECK: ran on main thread: false
 // CHECK-NEXT: result: 129
-
-// Force using Task:
-// Task enqueues to the global concurrent executor (background thread).
-// CHECK-TASK: ran on main thread: false
-// CHECK-TASK-NEXT: result: 129
 
 // Force using Task.immediate:
 // Task.immediate runs synchronously on the calling (main) thread.
