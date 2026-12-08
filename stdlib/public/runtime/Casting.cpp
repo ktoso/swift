@@ -248,8 +248,11 @@ swift::swift_getMangledTypeName(const Metadata *type) {
 TypeNamePair
 swift::swift_getFunctionFullNameFromMangledName(
     const char *mangledNameStart, uintptr_t mangledNameLength) {
-  // Nesting depth accepted in a distributed target's mangled name
-  static constexpr unsigned MaxTargetNameDepth = 64;
+  // Nesting depth accepted in a distributed target's mangled name. This only
+  // guards the stack, not the length of legitimate names: real nesting is a
+  // few levels, while each level costs well under 0.5 KB of stack (measured
+  // ~130 KB at 256 levels), safe even on a 512 KB worker thread stack.
+  static constexpr unsigned MaxTargetNameDepth = 256;
 
   llvm::StringRef mangledName(mangledNameStart, mangledNameLength);
 
