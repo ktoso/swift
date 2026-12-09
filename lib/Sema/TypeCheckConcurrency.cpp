@@ -8366,6 +8366,25 @@ swift::isDispatchQueueOperationName(StringRef name) {
       .Default(std::nullopt);
 }
 
+bool swift::isDispatchQueueOperationTakingNonSendableClosure(
+    const ValueDecl *decl) {
+  auto *func = dyn_cast_or_null<AbstractFunctionDecl>(decl);
+  if (!func)
+    return false;
+
+  auto *nominal = func->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal || nominal->getName().str() != "DispatchQueue")
+    return false;
+
+  // 'asyncUnsafe' deliberately opts out of Sendable checking.
+  auto name = func->getBaseName().userFacingName();
+  if (name == "asyncUnsafe")
+    return false;
+
+  auto operation = isDispatchQueueOperationName(name);
+  return operation && *operation == DispatchQueueOperation::Normal;
+}
+
 /// Determine whether this function is implicitly known to have its
 /// parameters of function type be @_unsafeSendable.
 ///

@@ -6183,7 +6183,8 @@ static bool hasCurriedSelf(ConstraintSystem &cs, ConcreteDeclRef callee,
 static void applyContextualClosureFlags(Expr *expr, unsigned paramIdx,
                                         const ParameterListInfo &paramInfo,
                                         bool requiresDynamicIsolationChecking,
-                                        bool isMacroArg) {
+                                        bool isMacroArg,
+                                        bool implicitlySending = false) {
   if (auto closure = dyn_cast<ClosureExpr>(expr)) {
     closure->setAllowsImplicitSelfCapture(
         paramInfo.isImplicitSelfCapture(paramIdx));
@@ -6193,7 +6194,7 @@ static void applyContextualClosureFlags(Expr *expr, unsigned paramIdx,
     closure->setInheritsActorContext(inheritActorContext, modifier);
 
     closure->setIsPassedToSendingParameter(
-        paramInfo.isSendingParameter(paramIdx));
+        implicitlySending || paramInfo.isSendingParameter(paramIdx));
     closure->setRequiresDynamicIsolationChecking(
         requiresDynamicIsolationChecking);
     closure->setIsMacroArgument(isMacroArg);
@@ -6203,12 +6204,13 @@ static void applyContextualClosureFlags(Expr *expr, unsigned paramIdx,
   if (auto captureList = dyn_cast<CaptureListExpr>(expr)) {
     applyContextualClosureFlags(captureList->getClosureBody(), paramIdx,
                                 paramInfo, requiresDynamicIsolationChecking,
-                                isMacroArg);
+                                isMacroArg, implicitlySending);
   }
 
   if (auto identity = dyn_cast<IdentityExpr>(expr)) {
     applyContextualClosureFlags(identity->getSubExpr(), paramIdx, paramInfo,
-                                requiresDynamicIsolationChecking, isMacroArg);
+                                requiresDynamicIsolationChecking, isMacroArg,
+                                implicitlySending);
   }
 }
 
@@ -6332,8 +6334,17 @@ ArgumentList *ExprRewriter::coerceCallArguments(
     return true;
   }();
 
+  // Closures passed to 'DispatchQueue.sync' and 'asyncAndWait' run on the
+  // queue, not on the caller's executor, so in Swift 6 mode they are treated
+  // as if the parameter were 'sending': they must not inherit the caller's
+  // actor isolation. Dispatch does not declare the parameter 'sending' yet.
+  bool closuresAreImplicitlySending =
+      dc->getASTContext().isLanguageModeAtLeast(LanguageMode::v6) &&
+      isDispatchQueueOperationTakingNonSendableClosure(callee.getDecl());
+
   auto applyFlagsToArgument = [&paramInfo,
                                &closuresRequireDynamicIsolationChecking,
+                               &closuresAreImplicitlySending,
                                &locator](unsigned paramIdx, Expr *argument) {
     if (!isClosureLiteralExpr(argument))
       return;
@@ -6342,7 +6353,7 @@ ArgumentList *ExprRewriter::coerceCallArguments(
 
     applyContextualClosureFlags(argument, paramIdx, paramInfo,
                                 closuresRequireDynamicIsolationChecking,
-                                isMacroArg);
+                                isMacroArg, closuresAreImplicitlySending);
   };
 
   // Quickly test if any further fix-ups for the argument types are necessary.

@@ -658,6 +658,16 @@ enum class DispatchQueueOperation {
 std::optional<DispatchQueueOperation>
 isDispatchQueueOperationName(StringRef name);
 
+/// Determine whether the given declaration is a DispatchQueue operation
+/// ('sync', 'asyncAndWait') whose closure parameter is not implicitly
+/// @Sendable. Every DispatchQueue operation runs its closure on the queue it is
+/// invoked on, so the closure crosses an isolation boundary; the 'Sendable'
+/// operations ('async', ...) already get @Sendable in strict contexts, but
+/// these ones are not checked at all. Dispatch does not declare the closure
+/// parameter 'sending', so closure literals passed to these operations are
+/// implicitly treated as 'sending'.
+bool isDispatchQueueOperationTakingNonSendableClosure(const ValueDecl *decl);
+
 /// Check the correctness of the given Sendable conformance.
 ///
 /// \returns true if an error occurred.
