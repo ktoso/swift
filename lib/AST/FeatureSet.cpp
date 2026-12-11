@@ -960,6 +960,17 @@ UNINTERESTING_FEATURE(ModernImportedCArrays)
 UNINTERESTING_FEATURE(ModernImportedCArraysOnly)
 
 static bool usesFeatureNonisolatedDistributedFunctions(Decl *decl) {
+  // Local-only 'nonisolated' stored properties of distributed actors
+  if (auto *var = dyn_cast<VarDecl>(decl))
+    return var->isLocalOnlyDistributedActorStorage();
+  if (auto *pbd = dyn_cast<PatternBindingDecl>(decl)) {
+    for (auto i : range(pbd->getNumPatternEntries()))
+      if (auto *anchorVar = pbd->getAnchoringVarDecl(i))
+        if (anchorVar->isLocalOnlyDistributedActorStorage())
+          return true;
+    return false;
+  }
+
   auto *func = dyn_cast<AbstractFunctionDecl>(decl);
   if (!func || !func->isDistributed())
     return false;

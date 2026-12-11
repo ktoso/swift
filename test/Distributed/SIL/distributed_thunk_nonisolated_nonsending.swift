@@ -3,6 +3,7 @@
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeNonsendingActorSystems.swiftmodule -module-name FakeNonsendingActorSystems -target %target-swift-6.0-abi-triple -I %t %S/../Inputs/FakeNonsendingActorSystems.swift
 // RUN: %target-swift-emit-silgen %s -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t | %FileCheck %s
 // RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %target-swift-emit-silgen %s -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t -enable-experimental-feature NonisolatedDistributedFunctions -D NONISOLATED_DISTRIBUTED_FUNCTIONS | %FileCheck %s --check-prefixes=CHECK,NONISOLATED %}
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %target-swift-emit-silgen %s -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t -enable-experimental-feature NonisolatedDistributedFunctions -D NONISOLATED_DISTRIBUTED_FUNCTIONS | %FileCheck %s --check-prefix=KNOWNLOCAL %}
 // REQUIRES: swift_swift_parser
 // REQUIRES: concurrency
 // REQUIRES: distributed
@@ -161,5 +162,47 @@ distributed actor Stateless {
 
   nonisolated(nonsending) distributed func echo() async -> String { "nonsending" }
   @concurrent distributed func concurrentEcho() async -> String { "concurrent" }
+}
+
+// The 'self' of a nonisolated distributed func is known to be local, so calls
+// on it invoke the isolated target directly rather than its distributed thunk
+//
+// KNOWNLOCAL-LABEL: sil hidden {{.*}}@$s{{.*}}10KnownLocalC11callsTargetyyYaF :
+// KNOWNLOCAL-NOT: FTE
+// KNOWNLOCAL: {{(class_method|function_ref)}} {{.*}}target
+// KNOWNLOCAL-NOT: FTE
+// KNOWNLOCAL: } // end sil function '$s{{.*}}10KnownLocalC11callsTargetyyYaF'
+//
+// KNOWNLOCAL-LABEL: sil hidden {{.*}}@$s{{.*}}10KnownLocalC21concurrentCallsTargetyyYaF :
+// KNOWNLOCAL-NOT: FTE
+// KNOWNLOCAL: {{(class_method|function_ref)}} {{.*}}target
+// KNOWNLOCAL-NOT: FTE
+// KNOWNLOCAL: } // end sil function '$s{{.*}}10KnownLocalC21concurrentCallsTargetyyYaF'
+//
+// Local-only storage is accessed directly, without checking for a remote actor
+//
+// KNOWNLOCAL-LABEL: sil hidden {{.*}}@$s{{.*}}10KnownLocalC10readsStateSiyYaF :
+// KNOWNLOCAL-NOT: __isRemoteActor
+// KNOWNLOCAL: ref_element_addr {{.*}}, #KnownLocal.state
+// KNOWNLOCAL-NOT: __isRemoteActor
+// KNOWNLOCAL: } // end sil function '$s{{.*}}10KnownLocalC10readsStateSiyYaF'
+distributed actor KnownLocal {
+  typealias ActorSystem = FakeActorSystem
+
+  nonisolated let state: Int = 0
+
+  distributed func target() {}
+
+  nonisolated(nonsending) distributed func callsTarget() async {
+    await self.target()
+  }
+
+  @concurrent distributed func concurrentCallsTarget() async {
+    await self.target()
+  }
+
+  nonisolated(nonsending) distributed func readsState() async -> Int {
+    self.state
+  }
 }
 #endif
