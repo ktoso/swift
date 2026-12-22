@@ -459,6 +459,11 @@ namespace swift {
     /// Disable the implicit import of the _StringProcessing module.
     bool DisableImplicitStringProcessingModuleImport = false;
 
+    /// Enable the experimental implicit import of the
+    /// _SwiftConcurrencyDefaultExecutors module, which picks the default
+    /// executors of the platform.
+    bool EnableImplicitDefaultExecutorsModuleImport = false;
+
     /// Disable the implicit import of the COM module.
     bool DisableImplicitCOMModuleImport = false;
 

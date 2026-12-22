@@ -748,6 +748,20 @@ static void recordShadowedDeclsAfterTypeMatch(
         }
       }
 
+      // Next, prefer any other module over the
+      // _SwiftConcurrencyDefaultExecutors module, which is imported implicitly,
+      // so that its declarations never make a lookup ambiguous.
+      if (auto deModule = ctx.getLoadedModule(ctx.Id_SwiftConcurrencyDefaultExecutors)) {
+        if ((firstModule == deModule) != (secondModule == deModule)) {
+          if (secondModule == deModule) {
+            shadowed.insert(secondDecl);
+            continue;
+          }
+          shadowed.insert(firstDecl);
+          break;
+        }
+      }
+
       // Next, prefer any other module over the Observation module.
       if (auto obsModule = ctx.getLoadedModule(ctx.Id_Observation)) {
         if ((firstModule == obsModule) != (secondModule == obsModule)) {

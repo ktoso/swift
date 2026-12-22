@@ -282,6 +282,10 @@ function(setup_lit_args ARGS_VAR_OUT tested_sdk test_results_dir resource_dir_ov
     list(APPEND swift_lit_args_result "--param" "platform_executors")
   endif()
 
+  if(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE)
+    list(APPEND swift_lit_args_result "--param" "default_executors")
+  endif()
+
   if(SWIFT_ENABLE_VOLATILE)
     list(APPEND swift_lit_args_result "--param" "volatile")
   endif()
@@ -362,6 +366,7 @@ normalize_boolean_spelling(SWIFT_ENABLE_WASM_PLUGINS)
 normalize_boolean_spelling(SWIFT_ENABLE_ASTGEN_BY_DEFAULT)
 normalize_boolean_spelling(SWIFT_ENABLE_SYNCHRONIZATION)
 normalize_boolean_spelling(SWIFT_ENABLE_PLATFORM_EXECUTORS)
+normalize_boolean_spelling(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE)
 normalize_boolean_spelling(SWIFT_ENABLE_VOLATILE)
 normalize_boolean_spelling(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
 normalize_boolean_spelling(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING)

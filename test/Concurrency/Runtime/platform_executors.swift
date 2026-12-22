@@ -1,6 +1,4 @@
-// `_SwiftPlatformExecutors` is restricted to `_SwiftConcurrencyDefaultExecutors`
-// via `-allowable-client`, so compile this runtime test under that client name.
-// RUN: %target-run-simple-swift(-parse-as-library -module-name _SwiftConcurrencyDefaultExecutors -Xfrontend -disable-availability-checking) | %FileCheck %s
+// RUN: %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking) | %FileCheck %s
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -16,13 +14,13 @@
 // Uses the executors of swift-platform-executors, which the toolchain builds
 // as the `_SwiftPlatformExecutors` module on non-Apple platforms.
 
-@_spi(ExperimentalCustomExecutors) import _SwiftPlatformExecutors
+@_spi(ExperimentalCustomExecutors) import _SwiftConcurrencyDefaultExecutors
 @_spi(ExperimentalCustomExecutors) import _Concurrency
 
 import Glibc
 
 // Install the platform executors as the main and default executors.
-typealias DefaultExecutorFactory = PlatformExecutorFactory
+typealias DefaultExecutorFactory = DefaultPlatformExecutorsFactory
 
 /// Returns the name of the current thread.
 ///
@@ -52,11 +50,11 @@ func currentThreadPoolName() -> String {
 
 /// An actor that runs on a platform serial executor.
 actor Counter {
-  let executor: PlatformSerialExecutor
+  let executor: any SerialExecutor
   var value = 0
   var threadNames: Set<String> = []
 
-  init(executor: PlatformSerialExecutor) {
+  init(executor: any SerialExecutor) {
     self.executor = executor
   }
 
@@ -96,7 +94,7 @@ actor Counter {
 
     // Child tasks that prefer a platform task executor run on its threads.
     // CHECK: task executor sum: 5050, threads: pe-pool
-    let (sum, poolThreads) = await PlatformExecutorFactory.withTaskExecutor(
+    let (sum, poolThreads) = await DefaultPlatformExecutorsFactory.withTaskExecutor(
       name: "pe-pool", poolSize: 4
     ) { executor in
       await withTaskGroup(of: (Int, String).self) { group in
@@ -118,7 +116,7 @@ actor Counter {
 
     // An actor with a platform serial executor runs on its thread.
     // CHECK: serial executor count: 1000, threads: pe-serial
-    await PlatformExecutorFactory.withSerialExecutor(name: "pe-serial") { executor in
+    await DefaultPlatformExecutorsFactory.withSerialExecutor(name: "pe-serial") { executor in
       let counter = Counter(executor: executor)
       await withTaskGroup(of: Void.self) { group in
         for _ in 0..<1000 {

@@ -292,6 +292,9 @@ IDENTIFIER(version)
 IDENTIFIER_(StringProcessing)
 IDENTIFIER(RegexBuilder)
 
+// Default executors
+IDENTIFIER_(SwiftConcurrencyDefaultExecutors)
+
 // Backtracing
 IDENTIFIER_(Backtracing)
 

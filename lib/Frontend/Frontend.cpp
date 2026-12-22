@@ -1309,6 +1309,14 @@ bool CompilerInvocation::shouldImportSwiftStringProcessing() const {
         FrontendOptions::ParseInputMode::SwiftModuleInterface;
 }
 
+bool CompilerInvocation::shouldImportSwiftDefaultExecutors() const {
+  // The module picks the executors that the `async` entry point installs, so
+  // it needs the `_Concurrency` module.
+  return getLangOptions().EnableImplicitDefaultExecutorsModuleImport &&
+      shouldImportSwiftConcurrency() &&
+      getFrontendOptions().ModuleName != SWIFT_DEFAULT_EXECUTORS_NAME;
+}
+
 bool CompilerInvocation::shouldImportCxx() const {
   // C++ Interop is disabled
   if (!getLangOptions().EnableCXXInterop)
@@ -1400,6 +1408,21 @@ void CompilerInstance::verifyImplicitStringProcessingImport() {
 bool CompilerInstance::canImportSwiftStringProcessing() const {
   ImportPath::Module::Builder builder(
       getASTContext().getIdentifier(SWIFT_STRING_PROCESSING_NAME));
+  auto modulePath = builder.get();
+  return getASTContext().testImportModule(modulePath);
+}
+
+void CompilerInstance::verifyImplicitDefaultExecutorsImport() {
+  if (Invocation.shouldImportSwiftDefaultExecutors() &&
+      !canImportSwiftDefaultExecutors()) {
+    Diagnostics.diagnose(SourceLoc(),
+                         diag::warn_implicit_default_executors_import_failed);
+  }
+}
+
+bool CompilerInstance::canImportSwiftDefaultExecutors() const {
+  ImportPath::Module::Builder builder(
+      getASTContext().getIdentifier(SWIFT_DEFAULT_EXECUTORS_NAME));
   auto modulePath = builder.get();
   return getASTContext().testImportModule(modulePath);
 }
@@ -1510,6 +1533,21 @@ ImplicitImportInfo CompilerInstance::getImplicitImportInfo() const {
     case ImplicitStdlibKind::Stdlib:
       if (canImportSwiftStringProcessing())
         pushImport(SWIFT_STRING_PROCESSING_NAME);
+      break;
+    }
+  }
+
+  // SILGen installs the `DefaultPlatformExecutorsFactory` of the module at the
+  // `async` entry point, unless the program declares its own.
+  if (Invocation.shouldImportSwiftDefaultExecutors()) {
+    switch (imports.StdlibKind) {
+    case ImplicitStdlibKind::Builtin:
+    case ImplicitStdlibKind::None:
+      break;
+
+    case ImplicitStdlibKind::Stdlib:
+      if (canImportSwiftDefaultExecutors())
+        pushImport(SWIFT_DEFAULT_EXECUTORS_NAME);
       break;
     }
   }
@@ -1818,6 +1856,7 @@ bool CompilerInstance::loadStdlibIfNeeded() {
 
   verifyImplicitConcurrencyImport();
   verifyImplicitStringProcessingImport();
+  verifyImplicitDefaultExecutorsImport();
 
   // If we failed to load, we should have already diagnosed.
   if (M->failedToLoad()) {

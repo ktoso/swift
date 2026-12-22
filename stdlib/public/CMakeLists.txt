@@ -499,6 +499,9 @@ if(SWIFT_BUILD_STDLIB AND NOT SWIFT_STDLIB_BUILD_ONLY_CORE_MODULES)
 
   if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
     add_subdirectory(PlatformExecutors)
+    if(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE)
+      add_subdirectory(_SwiftConcurrencyDefaultExecutors)
+    endif()
   endif()
 endif()
 

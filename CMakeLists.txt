@@ -1561,6 +1561,14 @@ if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
   endif()
 endif()
 
+# `_SwiftConcurrencyDefaultExecutors` picks the default executors of the
+# platform. On Apple platforms, the default executors still come from
+# `_Concurrency` / Dispatch.
+set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE FALSE)
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
+  set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE TRUE)
+endif()
+
 if(SWIFT_PARALLEL_LINK_JOBS)
   if(NOT CMAKE_MAKE_PROGRAM MATCHES "ninja")
     message(WARNING "Job pooling is only available with Ninja generators.")
@@ -1658,6 +1666,7 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Synchronization Support:            ${SWIFT_ENABLE_SYNCHRONIZATION}")
   message(STATUS "Volatile Support:                   ${SWIFT_ENABLE_VOLATILE}")
   message(STATUS "Platform Executors:                 ${SWIFT_ENABLE_PLATFORM_EXECUTORS}")
+  message(STATUS "Default Executors (non-Apple):      ${SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE}")
   message(STATUS "Pointer Bounds Support:             ${SWIFT_ENABLE_EXPERIMENTAL_POINTER_BOUNDS}")
   message(STATUS "Runtime Support:                    ${SWIFT_ENABLE_RUNTIME_MODULE}")
   message(STATUS "C++ Interop Support:                ${SWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP}")
