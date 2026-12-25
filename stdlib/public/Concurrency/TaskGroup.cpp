@@ -118,12 +118,15 @@ class DiscardingTaskGroup;
 /************************** QUEUE IMPL ***************************************/
 /*****************************************************************************/
 
-// A FIFO queue of the tasks of an accumulating task group that have completed
-// and are ready to be consumed. Rather than allocating a separate queue node
-// per item, items are threaded through an intrusive linked list stored in the
-// task itself (AsyncTask::GroupChildFragment's NextReadyTask), since a
-// task-group child task is only ever offered to (and thus only ever
-// enqueued into the ready queue of) its own group, and only once.
+// A FIFO queue of the completed tasks of an accumulating task group which
+// were taken out of the group's `incoming` stack, but not yet consumed by
+// `next()`. Rather than allocating a separate queue node per item, items are
+// threaded through an intrusive linked list stored in the task itself
+// (AsyncTask::GroupChildFragment's NextReadyTask), since a task-group child
+// task is only ever offered to its own group, and only once.
+//
+// This queue is only ever accessed by the task owning the group, and is
+// therefore not synchronized.
 //
 // A discarding task group does not use this queue; it only ever keeps a
 // single error around, see `DiscardingTaskGroup::storedError`.
@@ -135,7 +138,6 @@ class DiscardingTaskGroup;
 template<typename T>
 class NaiveTaskGroupQueue {
   AsyncTask *head = nullptr;
-  AsyncTask *tail = nullptr;
 
 public:
   NaiveTaskGroupQueue() = default;
@@ -143,13 +145,6 @@ public:
   NaiveTaskGroupQueue(const NaiveTaskGroupQueue<T> &) = delete;
 
   NaiveTaskGroupQueue &operator=(const NaiveTaskGroupQueue<T> &) = delete;
-
-  NaiveTaskGroupQueue(NaiveTaskGroupQueue<T> &&other) {
-    head = other.head;
-    tail = other.tail;
-    other.head = nullptr;
-    other.tail = nullptr;
-  }
 
   ~NaiveTaskGroupQueue() {}
 
@@ -160,9 +155,6 @@ public:
     AsyncTask *task = head;
     auto *fragment = task->groupChildFragment();
     head = fragment->getNextReadyTask();
-    if (!head) {
-      tail = nullptr;
-    }
     fragment->setNextReadyTask(nullptr);
     output = T::fromTaskResult(task, fragment->getReadyHadErrorResult());
     return true;
@@ -172,17 +164,22 @@ public:
     return head == nullptr;
   }
 
-  void enqueue(const T item) {
-    AsyncTask *task = item.getTask();
-    auto *fragment = task->groupChildFragment();
-    fragment->setNextReadyTask(nullptr);
-    fragment->setReadyHadErrorResult(item.hadErrorResult());
-    if (tail) {
-      tail->groupChildFragment()->setNextReadyTask(task);
-    } else {
-      head = task;
+  /// Fill the (empty) queue with a list of completed tasks, linked through
+  /// their NextReadyTask, in the reverse order of their completion, i.e.
+  /// `mostRecent` is the task which completed last.
+  ///
+  /// The list is reversed in place, so that tasks are dequeued in the order
+  /// in which they completed.
+  void fillWithReversed(AsyncTask *mostRecent) {
+    assert(isEmpty() && "only an empty queue can be refilled");
+    AsyncTask *reversed = nullptr;
+    while (auto task = mostRecent) {
+      auto *fragment = task->groupChildFragment();
+      mostRecent = fragment->getNextReadyTask();
+      fragment->setNextReadyTask(reversed);
+      reversed = task;
     }
-    tail = task;
+    head = reversed;
   }
 };
 
@@ -341,7 +338,8 @@ protected:
   void lock() const {}
   void unlock() const {}
 #else
-  // TODO: move to lockless via the status atomic (make readyQueue an mpsc_queue_t<ReadyQueueItem>)
+  // Only used by DiscardingTaskGroup, an AccumulatingTaskGroup coordinates its
+  // child tasks without a lock, see AccumulatingTaskGroup::incoming.
   mutable Mutex mutex_;
 
   void lock() const { mutex_.lock(); }
@@ -379,12 +377,6 @@ protected:
     return task;
   }
 
-  /// Queue containing completed tasks offered into this group.
-  ///
-  /// The low bits contain the status, the rest of the pointer is the
-  /// AsyncTask.
-  NaiveTaskGroupQueue<ReadyQueueItem> readyQueue;
-
   ResultTypeInfo successType;
 
   /// Whether the group is cancelled, and the reason of its first
@@ -403,7 +395,6 @@ protected:
     : TaskGroupTaskStatusRecord(),
       status(initialStatus),
       waitQueue(nullptr),
-      readyQueue(),
       successType(T),
       cancellation(0) {}
 
@@ -444,16 +435,10 @@ public:
   /// up whenever a task calls next() the next time.
   SWIFT_CONCURRENCY_ABSTRACT(virtual void offer(AsyncTask *completed, AsyncContext *context));
 
-  // Enqueue the completed task onto ready queue if there are no waiting tasks yet
-  SWIFT_CONCURRENCY_ABSTRACT(virtual void enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult));
-
-  /// Resume waiting task with result from `completedTask`
-  PreparedWaitingTask prepareWaitingTaskWithTask(AsyncTask *waitingTask,
-                         AsyncTask *completedTask,
-                         TaskGroupStatus &assumed,
-                         bool hadErrorResult);
-
-  // NOTE: In today's implementation we MUST hold the group lock when claiming a task.
+  /// Take the waiting task out of the `waitQueue`.
+  ///
+  /// Only the one task which is responsible for resuming the waiting task
+  /// may claim it; each kind of group decides who that is in its own way.
   AsyncTask *claimWaitingTask();
 
   /// Should be the final operation a group locking operation performs e.g. in waitAll or offer.
@@ -473,29 +458,10 @@ public:
 
   uint64_t pendingTasks() const;
 
-  /// Compare-and-set old status to a status derived from the old one,
-  /// by simultaneously decrementing one Pending and one Waiting tasks.
-  ///
-  /// This is used to atomically perform a waiting task completion.
-  /// The change is made with relaxed memory ordering.
-  ///
-  /// This can be safely used in a discarding task group as well,
-  /// where the "ready" change will simply be ignored, since there
-  /// are no ready bits to change.
-  void statusCompletePendingReadyWaiting(TaskGroupStatus &old);
-
   /// Cancel the task group and all tasks within it.
   ///
   /// Returns `true` if this is the first time cancelling the group, false otherwise.
   bool isCancelled() const;
-
-  /// Set waiting status bit.
-  ///
-  /// Returns *assumed* new status, including the just performed +1.
-  TaskGroupStatus statusMarkWaitingAssumeAcquire();
-
-  /// Remove waiting status bit.
-  TaskGroupStatus statusRemoveWaitingRelease();
 
   /// Mark the waiting status bit.
   /// A waiting task MUST have been already enqueued in the `waitQueue`.
@@ -538,22 +504,21 @@ static std::string to_string(TaskGroupBase::PollStatus status) {
 /// The status of a task group.
 ///
 /// Its exact structure depends on the type of group, and therefore a group must be passed to operations
-/// which may be touching the 'ready' bits; Only an "accumulating" task group maintains the 'ready' count,
-/// while all kinds of group use the 'pending' count (with varying width though).
+/// which read the 'pending' count, as its width depends on the kind of group.
 ///
 /// The cancellation of the group isn't part of its status, see
 /// `TaskGroupBase::cancellation`.
 ///
 /// Accumulating group status:
-///     [1:reserved][1:waiting][31:ready count][31:pending count]
+///     [1:reserved][1:unused][31:unused][31:pending count]
 /// Discarding group status:
 ///     [1:reserved][1:waiting][62:pending count]
+///
+/// An accumulating group tracks its waiting task and its completed tasks in
+/// `AccumulatingTaskGroup::incoming` instead, its pending count includes the
+/// completed tasks which were not consumed by `next()` yet.
 struct TaskGroupStatus {
   static const uint64_t waiting                 = 0b0100000000000000000000000000000000000000000000000000000000000000;
-
-  // 31 bits for ready tasks counter
-  static const uint64_t maskReady               = 0b0011111111111111111111111111111110000000000000000000000000000000;
-  static const uint64_t oneReadyTask            = 0b0000000000000000000000000000000010000000000000000000000000000000;
 
   // 31 bits for pending tasks counter, while accumulating results (default mode)
   static const uint64_t maskAccumulatingPending = 0b0000000000000000000000000000000001111111111111111111111111111111;
@@ -580,12 +545,6 @@ struct TaskGroupStatus {
     return (status & waiting) > 0;
   }
 
-  unsigned int readyTasks(const TaskGroupBase* _Nonnull group) {
-    assert(group->isAccumulatingResults()
-           && "attempted to check ready tasks on group that does not accumulate results!");
-    return (status & maskReady) >> 31;
-  }
-
   uint64_t pendingTasks(const TaskGroupBase* _Nonnull group) {
     if (group->isAccumulatingResults()) {
       return (status & maskAccumulatingPending);
@@ -596,36 +555,6 @@ struct TaskGroupStatus {
 
   bool isEmpty(const TaskGroupBase *group) {
     return pendingTasks(group) == 0;
-  }
-
-  /// Status value decrementing the Ready, Pending and Waiting counters by one.
-  TaskGroupStatus completingPendingReadyWaiting(const TaskGroupBase* _Nonnull group) {
-    assert(pendingTasks(group) &&
-           "can only complete waiting task when pending tasks available");
-    assert(group->isDiscardingResults() || readyTasks(group) &&
-                                           "can only complete waiting task when ready tasks available");
-    assert(hasWaitingTask() &&
-           "can only complete waiting task when waiting task available");
-    uint64_t change = waiting + onePendingTask;
-    // only while accumulating results does the status contain "ready" bits;
-    // so if we're in "discard results" mode, we must not decrement the ready count,
-    // as there is no ready count in the status.
-    change += group->isAccumulatingResults() ? oneReadyTask : 0;
-
-    TaskGroupStatus newStatus{status - change};
-    SWIFT_TASK_GROUP_DEBUG_LOG(group, "completingPendingReadyWaiting %s",
-                               newStatus.to_string(group).c_str());
-    return newStatus;
-  }
-
-  TaskGroupStatus completingPendingReady(const TaskGroupBase* _Nonnull group) {
-    assert(pendingTasks(group) &&
-           "can only complete waiting task when pending tasks available");
-    assert(group->isDiscardingResults() || readyTasks(group) &&
-                                           "can only complete waiting task when ready tasks available");
-    auto change = onePendingTask;
-    change += group->isAccumulatingResults() ? oneReadyTask : 0;
-    return TaskGroupStatus{status - change};
   }
 
   static void reportPendingTaskOverflow(TaskGroupBase* group, TaskGroupStatus status) {
@@ -683,7 +612,7 @@ struct TaskGroupStatus {
 #if !SWIFT_CONCURRENCY_EMBEDDED
   /// Pretty prints the status, as follows:
   /// If accumulating results:
-  ///     TaskGroupStatus{ C:{cancelled} W:{waiting task} R:{ready tasks} P:{pending tasks} {binary repr} }
+  ///     TaskGroupStatus{ C:{cancelled} P:{pending tasks} {binary repr} }
   /// If discarding results:
   ///     TaskGroupStatus{ C:{cancelled} W:{waiting task} P:{pending tasks} {binary repr} }
   ///
@@ -695,13 +624,11 @@ struct TaskGroupStatus {
       str.append("C:"); // cancelled
       str.append(group->isCancelled() ? "y " : "n ");
     }
-    str.append("W:"); // has waiting task
-    str.append(hasWaitingTask() ? "y" : "n");
-    if (group && group->isAccumulatingResults()) {
-      str.append(" R:"); // ready
-      str.append(std::to_string(readyTasks(group)));
+    if (!group || group->isDiscardingResults()) {
+      str.append("W:"); // has waiting task
+      str.append(hasWaitingTask() ? "y " : "n ");
     }
-    str.append(" P:"); // pending
+    str.append("P:"); // pending
     str.append(std::to_string(pendingTasks(group)));
     str.append(" " + std::bitset<64>(status).to_string());
     str.append(" }");
@@ -715,19 +642,7 @@ struct TaskGroupStatus {
   };
 };
 
-void TaskGroupBase::statusCompletePendingReadyWaiting(TaskGroupStatus &old) {
-  while (!status.compare_exchange_weak(
-      old.status, old.completingPendingReadyWaiting(this).status,
-      /*success*/ std::memory_order_relaxed,
-      /*failure*/ std::memory_order_relaxed)) {
-  } // Loop until the compare_exchange succeeds
-}
-
 AsyncTask *TaskGroupBase::claimWaitingTask() {
-  assert(statusLoadRelaxed().hasWaitingTask() &&
-         "attempted to claim waiting task but status indicates no waiting "
-         "task is present!");
-
   auto waitingTask = authWaitingTask(
       waitQueue.exchange(nullptr, std::memory_order_acquire));
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "claimed waiting task %p", waitingTask);
@@ -781,14 +696,6 @@ uint64_t TaskGroupBase::pendingTasks() const {
   return s.pendingTasks(this);
 }
 
-TaskGroupStatus TaskGroupBase::statusMarkWaitingAssumeAcquire() {
-  auto old = status.fetch_or(TaskGroupStatus::waiting, std::memory_order_acquire);
-  TaskGroupStatus newStatus{old | TaskGroupStatus::waiting};
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "statusMarkWaitingAssumeAcquire %s",
-                             newStatus.to_string(this).c_str());
-  return newStatus;
-}
-
 TaskGroupStatus TaskGroupBase::statusMarkWaitingAssumeRelease() {
   auto old = status.fetch_or(TaskGroupStatus::waiting,
                              std::memory_order_release);
@@ -840,14 +747,6 @@ bool TaskGroupBase::statusAddPendingTask(bool unconditionally) {
   return cancelled;
 }
 
-TaskGroupStatus TaskGroupBase::statusRemoveWaitingRelease() {
-  auto old = status.fetch_and(~TaskGroupStatus::waiting,
-                              std::memory_order_release);
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "statusRemoveWaitingRelease %s",
-                             old.to_string(this).c_str());
-  return TaskGroupStatus{old};
-}
-
 bool TaskGroupBase::statusCancel(size_t reason) {
   // The first cancellation of the group decides its reason.
   auto oldCancellation = cancellation.load(std::memory_order_relaxed);
@@ -875,13 +774,71 @@ size_t TaskGroupBase::getCancellationReason() const {
 /******************************************************************************/
 
 /// The default TaskGroup implementation, which accumulates results until they are consumed using `await next()`.
+///
+/// # Completing child tasks
+///
+/// Child tasks complete concurrently with each other and with the owning
+/// task, which is the only task which consumes their results (in `next()`).
+/// They coordinate through a single atomic word, `incoming`, without a lock:
+///
+///   - a completing child task pushes itself onto the `incoming` stack with a
+///     single compare-and-swap, or, if the owning task is waiting, takes the
+///     waiting marker out of `incoming` and resumes the owning task directly
+///     with its result
+///   - the owning task takes all completed tasks out of `incoming` at once
+///     (an exchange) into its own `readyQueue`, which it consumes one by one
+///     without any further synchronization
+///   - if there are no completed tasks, the owning task suspends by swapping
+///     `incoming` from empty to the waiting marker; if this fails, a task has
+///     completed in the meantime, and the owning task takes it instead
+///
+/// The pending count in the group's status counts the tasks that were added
+/// to the group but not consumed yet, so it is only ever changed by the
+/// owning task, or by the child task resuming it while it is suspended.
+///
+/// Since children only ever push single tasks, and the owning task only ever
+/// takes the whole stack, the stack is not subject to the ABA problem.
+///
+/// # Lifetime of the group
+///
+/// The owning task destroys the group once it consumed all child tasks. A
+/// child task therefore must not touch the group anymore after it published
+/// its completion in `incoming`, or after it resumed the owning task.
 class AccumulatingTaskGroup: public TaskGroupBase {
   friend class ::swift::AsyncTask;
+
+  /// No completed tasks, and the owning task is not waiting.
+  static constexpr uintptr_t IncomingEmpty = 0;
+
+  /// The owning task is suspended in `next()`, waiting for a child task to
+  /// complete; the waiting task is stored in `waitQueue`.
+  static constexpr uintptr_t IncomingWaiting = 1;
+
+  /// The completed tasks which the owning task did not take out of the group
+  /// yet, or the marker that the owning task is waiting for one.
+  ///
+  /// This is either `IncomingEmpty`, `IncomingWaiting`, or a pointer to the
+  /// child task which completed last. The other completed tasks are linked
+  /// through their NextReadyTask, from the most recently completed one to the
+  /// least recently completed one. The group holds a +1 retain on each of
+  /// them, which `next()` releases after consuming the task's result.
+  ///
+  /// Completed tasks and the waiting marker are never both present: a child
+  /// completing while the owning task is waiting resumes it directly.
+  std::atomic<uintptr_t> incoming;
+
+  /// The completed tasks the owning task took out of `incoming`, but did not
+  /// consume yet, in the order in which they completed.
+  ///
+  /// Only ever accessed by the owning task.
+  NaiveTaskGroupQueue<ReadyQueueItem> readyQueue;
 
 public:
 
   explicit AccumulatingTaskGroup(ResultTypeInfo T)
-    : TaskGroupBase(T, TaskGroupStatus::initial().status) {}
+    : TaskGroupBase(T, TaskGroupStatus::initial().status),
+      incoming(IncomingEmpty),
+      readyQueue() {}
 
   virtual void destroy() override;
 
@@ -891,23 +848,7 @@ public:
     return false;
   }
 
-  /// Returns *assumed* new status.
-  ///
-  /// If the group is not accumulating results, the "ready" count does not exist,
-  /// and this is just a plan load().
-  TaskGroupStatus statusAddReadyAssumeAcquire() {
-    auto old = status.fetch_add(TaskGroupStatus::oneReadyTask,
-                                std::memory_order_acquire);
-    auto s = TaskGroupStatus{old + TaskGroupStatus::oneReadyTask};
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "statusMarkWaitingAssumeRelease %s",
-                               s.to_string(this).c_str());
-    assert(s.readyTasks(this) <= s.pendingTasks(this));
-    return s;
-  }
-
   virtual void offer(AsyncTask *completed, AsyncContext *context) override;
-
-  virtual void enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) override;
 
   /// Attempt to dequeue ready tasks and complete the waitingTask.
   ///
@@ -918,6 +859,32 @@ public:
   /// and the waitingTask eventually be woken up by a completion.
   PollResult poll(AsyncTask *waitingTask);
 
+private:
+  /// Decrement the pending count, after a completed task was consumed.
+  ///
+  /// Only called by the owning task, or by a child task resuming the owning
+  /// task while it is suspended.
+  void statusCompletePending() {
+    auto old = status.fetch_sub(TaskGroupStatus::onePendingTask,
+                                std::memory_order_relaxed);
+    (void)old;
+    assert(TaskGroupStatus{old}.pendingTasks(this) > 0 &&
+           "attempted to decrement pending count when it was 0 already");
+  }
+
+  /// Move all completed tasks from `incoming` into the `readyQueue`.
+  ///
+  /// Only called by the owning task while it isn't waiting, and when the
+  /// `readyQueue` is empty. Returns whether there were any completed tasks.
+  bool takeIncomingTasks();
+
+  /// Resume the waiting task with the result of `completedTask`.
+  ///
+  /// Must only be called by the child task which took the waiting marker out
+  /// of `incoming`.
+  PreparedWaitingTask prepareWaitingTaskWithTask(AsyncTask *waitingTask,
+                                                 AsyncTask *completedTask,
+                                                 bool hadErrorResult);
 };
 
 /******************************************************************************/
@@ -958,12 +925,6 @@ public:
     return true;
   }
 
-  /// Returns *assumed* new status.
-  TaskGroupStatus statusAddReadyAssumeAcquire(const DiscardingTaskGroup *group) {
-    assert(group->isDiscardingResults());
-    return TaskGroupStatus{status.load(std::memory_order_acquire)};
-  }
-
   TaskGroupStatus statusLoadRelaxed() {
     return TaskGroupStatus{status.load(std::memory_order_relaxed)};
   }
@@ -987,8 +948,6 @@ public:
   }
 
   virtual void offer(AsyncTask *completed, AsyncContext *context) override;
-
-  virtual void enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) override;
 
   /// Attempt to dequeue ready tasks and complete the waitingTask.
   ///
@@ -1243,8 +1202,8 @@ void AccumulatingTaskGroup::destroy() {
 #if SWIFT_TASK_GROUP_DEBUG_LOG_ENABLED
   if (!this->isEmpty()) {
     auto status = this->statusLoadRelaxed();
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "destroy, tasks .ready = %d, .pending = %llu",
-                         status.readyTasks(this), status.pendingTasks(this));
+    SWIFT_TASK_GROUP_DEBUG_LOG(this, "destroy, tasks .pending = %llu",
+                         status.pendingTasks(this));
   } else {
     SWIFT_TASK_DEBUG_LOG("destroying task group = %p", this);
   }
@@ -1260,6 +1219,9 @@ void AccumulatingTaskGroup::destroy() {
   // No need to drain our queue here, as by the time we call destroy,
   // all tasks inside the group must have been awaited on already.
   // This is done in Swift's withTaskGroup function explicitly.
+  assert(incoming.load(std::memory_order_relaxed) == IncomingEmpty &&
+         readyQueue.isEmpty() &&
+         "Task group still has completed tasks which were not consumed!");
 
   // destroy the group's storage
   this->~AccumulatingTaskGroup();
@@ -1269,8 +1231,8 @@ void DiscardingTaskGroup::destroy() {
 #if SWIFT_TASK_GROUP_DEBUG_LOG_ENABLED
   if (!this->isEmpty()) {
     auto status = this->statusLoadRelaxed();
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "destroy, tasks .ready = %d, .pending = %llu",
-                         status.readyTasks(this), status.pendingTasks(this));
+    SWIFT_TASK_GROUP_DEBUG_LOG(this, "destroy, tasks .pending = %llu",
+                         status.pendingTasks(this));
   } else {
     SWIFT_TASK_DEBUG_LOG("destroying discarding task group = %p", this);
   }
@@ -1349,35 +1311,6 @@ static void fillGroupNextResult(TaskFutureWaitAsyncContext *context,
   }
 }
 
-static void _enqueueCompletedTask(NaiveTaskGroupQueue<ReadyQueueItem> *readyQueue,
-                                  AsyncTask *completedTask,
-                                  bool hadErrorResult) {
-  auto readyItem = ReadyQueueItem::get(
-      hadErrorResult ? ReadyStatus::Error : ReadyStatus::Success,
-      completedTask
-  );
-
-  assert(completedTask == readyItem.getTask());
-  assert(readyItem.getTask()->isFuture());
-  readyQueue->enqueue(readyItem);
-}
-
-// TaskGroup is locked upon entry and exit
-void AccumulatingTaskGroup::enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) {
-  // Retain the task while it is in the queue; it must remain alive until
-  // it is found by poll.  This retain will be balanced by the release in poll.
-  swift_retain(completedTask);
-
-  _enqueueCompletedTask(&readyQueue, completedTask, hadErrorResult);
-}
-
-void DiscardingTaskGroup::enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) {
-  // A discarding group never keeps completed tasks around, it only stores the
-  // first error, see storeChildError.
-  swift_Concurrency_fatalError(
-      0, "discarding task group must not enqueue completed tasks");
-}
-
 void TaskGroup::offer(AsyncTask *completedTask, AsyncContext *context) {
   asBaseImpl(this)->offer(completedTask, context);
 }
@@ -1389,68 +1322,84 @@ void AccumulatingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *contex
   assert(completedTask->hasGroupChildFragment());
   assert(completedTask->groupChildFragment()->getGroup() == asAbstract(this));
 
+  auto asyncContextPrefix = reinterpret_cast<FutureAsyncContextPrefix *>(
+      reinterpret_cast<char *>(context) - sizeof(FutureAsyncContextPrefix));
+  bool hadErrorResult = asyncContextPrefix->errorResult != nullptr;
+
+  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, completedTask:%p, error:%d, status:%s",
+                             completedTask, hadErrorResult,
+                             statusString().c_str());
+
+  auto fragment = completedTask->groupChildFragment();
+  fragment->setReadyHadErrorResult(hadErrorResult);
+
   // The current ownership convention is that we are *not* given ownership
   // of a retain on completedTask; we're called from the task completion
   // handler, and the task will release itself.  So if we need the task
-  // to survive this call (e.g. because there isn't an immediate waiting
-  // task), we will need to retain it, which we do in enqueueCompletedTask.
+  // to survive this call (because there isn't an immediate waiting task),
+  // we will need to retain it, which we do before storing it in `incoming`.
   // This is wasteful, and the task completion function should be fixed to
   // transfer ownership of a retain into this function, in which case we
   // will need to release in the other path.
-  lock();
+  bool retainedForIncoming = false;
 
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, completedTask:%p, status:%s",
-                             completedTask,
-                             statusString().c_str());
+  auto head = incoming.load(std::memory_order_relaxed);
+  while (true) {
+#if !SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
+    // ==== a) the owning task is waiting, resume it with our result ---------
+    if (head == IncomingWaiting) {
+      // Taking the waiting marker out of `incoming` makes us the only task
+      // which may resume the waiting task. This pairs with the release of
+      // the owning task which put the marker there, after it stored itself
+      // into `waitQueue`.
+      if (!incoming.compare_exchange_weak(head, IncomingEmpty,
+                                          /*success*/ std::memory_order_acquire,
+                                          /*failure*/ std::memory_order_relaxed)) {
+        continue; // We raced with another completing task, try again.
+      }
 
-  // Immediately increment ready count and acquire the status
-  //
-  // NOTE: If the group is `discardResults` this becomes a plain load(),
-  //       since there is no ready count to maintain.
-  //
-  // Examples:
-  //   W:n R:0 P:3 -> W:n R:1 P:3 // no waiter, 2 more pending tasks
-  //   W:n R:0 P:1 -> W:n R:1 P:1 // no waiter, no more pending tasks
-  //   W:n R:0 P:1 -> W:y R:1 P:1 // complete immediately
-  //   W:n R:0 P:1 -> W:y R:1 P:3 // complete immediately, 2 more pending tasks
-  TaskGroupStatus assumed = statusAddReadyAssumeAcquire();
+      if (retainedForIncoming) {
+        // A previous attempt at storing the task failed, and we no longer
+        // need to keep the task alive after all.
+        swift_release(completedTask);
+      }
 
-  auto asyncContextPrefix = reinterpret_cast<FutureAsyncContextPrefix *>(
-      reinterpret_cast<char *>(context) - sizeof(FutureAsyncContextPrefix));
-  bool hadErrorResult = false;
-  auto errorObject = asyncContextPrefix->errorResult;
-  if (errorObject) {
-    // instead, we need to enqueue this result:
-    hadErrorResult = true;
-  }
+      auto waitingTask = claimWaitingTask();
+      SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, waitingTask = %p", waitingTask);
+      auto prepared = prepareWaitingTaskWithTask(
+          /*complete=*/waitingTask, /*with=*/completedTask, hadErrorResult);
+      return runWaitingTask(prepared);
+    }
+#endif
 
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "ready: %d, pending: %llu",
-                       assumed.readyTasks(this), assumed.pendingTasks(this));
-
-  // ==== a) has waiting task, so let us complete it right away
-  if (assumed.hasWaitingTask()) {
-    auto waitingTask = claimWaitingTask();
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, waitingTask = %p", waitingTask);
-    assert(waitingTask);
-    auto prepared = prepareWaitingTaskWithTask(
-        /*complete=*/waitingTask, /*with=*/completedTask,
-        assumed, hadErrorResult);
-    // we must unlock before running the waiting task,
-    // in order to avoid the potential for the resumed task
-    // to cause a group destroy, in which case the unlock might
-    // attempt memory in an invalid state.
-    unlock();
-    return runWaitingTask(prepared);
-  } else {
-    // ==== b) enqueue completion ------------------------------------------------
+    // ==== b) store the completed task for the owning task to consume -------
     //
-    // else, no-one was waiting (yet), so we have to instead enqueue to the message
-    // queue when a task polls during next() it will notice that we have a value
-    // ready for it, and will process it immediately without suspending.
-    assert(!waitQueue.load(std::memory_order_relaxed));
+    // No-one is waiting (yet), so we push the task onto `incoming`; as the
+    // owning task calls next(), it will notice that we have a value ready
+    // for it, and will process it immediately without suspending.
+    //
+    // In the task-to-thread model, the owning task does not actually suspend
+    // while waiting, it runs a child task inline and looks for completed
+    // tasks afterwards. So we always store the completed task, replacing the
+    // waiting marker, if the owning task is waiting.
+    if (!retainedForIncoming) {
+      // Balanced by the release in next(), after consuming the task.
+      swift_retain(completedTask);
+      retainedForIncoming = true;
+    }
+    fragment->setNextReadyTask(
+        head == IncomingWaiting ? nullptr : reinterpret_cast<AsyncTask *>(head));
 
-    enqueueCompletedTask(completedTask, hadErrorResult);
-    return unlock();
+    // This release pairs with the acquire of the owning task taking the
+    // completed tasks, publishing our result (and link) to it.
+    if (incoming.compare_exchange_weak(head,
+                                       reinterpret_cast<uintptr_t>(completedTask),
+                                       /*success*/ std::memory_order_release,
+                                       /*failure*/ std::memory_order_relaxed)) {
+      // The owning task may now consume our result and destroy the group at
+      // any time, so we must not touch the group anymore.
+      return;
+    } // else, we raced with another task, try again.
   }
 }
 
@@ -1572,61 +1521,43 @@ void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context)
 #endif
 }
 
-/// Must be called while holding the TaskGroup lock.
-TaskGroupBase::PreparedWaitingTask TaskGroupBase::prepareWaitingTaskWithTask(
-    AsyncTask *waitingTask,
-    AsyncTask *completedTask,
-    TaskGroupStatus &assumed,
-    bool hadErrorResult) {
+TaskGroupBase::PreparedWaitingTask
+AccumulatingTaskGroup::prepareWaitingTaskWithTask(AsyncTask *waitingTask,
+                                                  AsyncTask *completedTask,
+                                                  bool hadErrorResult) {
   SWIFT_TASK_GROUP_DEBUG_LOG(this,
                              "resume, waitingTask = %p, completedTask = %p, "
                              "error:%d",
                              waitingTask, completedTask, hadErrorResult);
   assert(waitingTask && "waitingTask must not be null when attempting to resume it");
-  assert(assumed.hasWaitingTask());
-#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-        // In the task-to-thread model, child tasks are always actually
-        // run synchronously on the parent task's thread.  For task groups
-        // specifically, this means that poll() will pick a child task
-        // that was added to the group and run it to completion as a
-        // subroutine.  Therefore, when we enter offer(), we know that
-        // the parent task is waiting and we can just return to it.
 
-        // The task-to-thread logic in poll() currently expects the child
-        // task to enqueue itself instead of just filling in the result in
-        // the waiting task.  This is a little wasteful; there's no reason
-        // we can't just have the parent task set itself up as a waiter.
-        // But since it's what we're doing, we basically take the same
-        // path as we would if there wasn't a waiter.
-        enqueueCompletedTask(completedTask, hadErrorResult);
-        return {nullptr};
-#else /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
-        statusCompletePendingReadyWaiting(assumed);
+  // The waiting task is going to consume the completed task right away. It
+  // is suspended, so nothing else can change the pending count concurrently.
+  statusCompletePending();
 
-        // Populate the waiting task with value from completedTask.
-        auto result = PollResult::get(completedTask, hadErrorResult);
-        SWIFT_TASK_GROUP_DEBUG_LOG(this,
-                                   "resume waiting DONE, task = %p, error:%d, complete with = %p, status = %s",
-                                   waitingTask, hadErrorResult, completedTask, statusString().c_str());
+  // Populate the waiting task with value from completedTask.
+  auto result = PollResult::get(completedTask, hadErrorResult);
+  SWIFT_TASK_GROUP_DEBUG_LOG(this,
+                             "resume waiting DONE, task = %p, error:%d, complete with = %p, status = %s",
+                             waitingTask, hadErrorResult, completedTask, statusString().c_str());
 
-        auto waitingContext =
-            static_cast<TaskFutureWaitAsyncContext *>(
-                waitingTask->ResumeContext);
-        fillGroupNextResult(waitingContext, result);
+  auto waitingContext =
+      static_cast<TaskFutureWaitAsyncContext *>(
+          waitingTask->ResumeContext);
+  fillGroupNextResult(waitingContext, result);
 
-        // Remove the child from the task group's running tasks list.
-        // The parent task isn't currently running (we're about to wake
-        // it up), so we're still synchronous with it.  We can safely
-        // acquire our parent's status record lock here (which would
-        // ordinarily run the risk of deadlock, since e.g. cancellation
-        // does a parent -> child traversal while recursively holding
-        // locks) because we know that the child task is completed and
-        // we can't be holding its locks ourselves.
-        _swift_taskGroup_detachChild(asAbstract(this), completedTask);
+  // Remove the child from the task group's running tasks list.
+  // The parent task isn't currently running (we're about to wake
+  // it up), so we're still synchronous with it.  We can safely
+  // acquire our parent's status record lock here (which would
+  // ordinarily run the risk of deadlock, since e.g. cancellation
+  // does a parent -> child traversal while recursively holding
+  // locks) because we know that the child task is completed and
+  // we can't be holding its locks ourselves.
+  _swift_taskGroup_detachChild(asAbstract(this), completedTask);
 
-        _swift_tsan_acquire(static_cast<Job *>(waitingTask));
-        return {waitingTask};
-#endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
+  _swift_tsan_acquire(static_cast<Job *>(waitingTask));
+  return {waitingTask};
 }
 
 /// Must be called while holding the TaskGroup lock.
@@ -1744,7 +1675,7 @@ static void swift_taskGroup_wait_next_throwingImpl(
       // Remove the child from the task group's running tasks list.
       _swift_taskGroup_detachChild(asAbstract(group), completedTask);
 
-      // Balance the retain done by enqueueCompletedTask.
+      // Balance the retain done by offer, when it stored the task.
       swift_release(completedTask);
     }
 
@@ -1752,9 +1683,31 @@ static void swift_taskGroup_wait_next_throwingImpl(
   }
 }
 
+bool AccumulatingTaskGroup::takeIncomingTasks() {
+  assert(readyQueue.isEmpty());
+
+  // This acquire pairs with the release of every child task which stored
+  // itself in `incoming`, since they all did so with a read-modify-write.
+  auto head = incoming.exchange(IncomingEmpty, std::memory_order_acquire);
+
+#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
+  // The owning task may have "waited" by running a child task inline, which
+  // did not complete (yet), see poll.
+  if (head == IncomingWaiting)
+    return false;
+#endif
+  assert(head != IncomingWaiting &&
+         "the owning task cannot be waiting while it is taking tasks");
+
+  if (head == IncomingEmpty)
+    return false;
+
+  readyQueue.fillWithReversed(reinterpret_cast<AsyncTask *>(head));
+  return true;
+}
+
 PollResult AccumulatingTaskGroup::poll(AsyncTask *waitingTask) {
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "poll, waitingTask:%p", waitingTask);
-  lock();
   assert(isAccumulatingResults() &&
          "attempted to poll TaskGroup in discard-results mode!");
 
@@ -1765,153 +1718,106 @@ PollResult AccumulatingTaskGroup::poll(AsyncTask *waitingTask) {
 
   // Have we suspended the task?
   bool hasSuspended = false;
-  bool haveRunOneChildTaskInline = false;
 
-#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-reevaluate_if_taskgroup_has_results:;
-#endif
-  auto assumed = statusMarkWaitingAssumeAcquire();
-  if (haveRunOneChildTaskInline) {
-    assert(assumed.readyTasks(this));
-  }
-
-  // ==== 1) bail out early if no tasks are pending ----------------------------
-  if (assumed.isEmpty(this)) {
-    SWIFT_TASK_DEBUG_LOG("poll group = %p, group is empty, no pending tasks", this);
-    // No tasks in flight, we know no tasks were submitted before this poll
-    // was issued, and if we parked here we'd potentially never be woken up.
-    // Bail out and return `nil` from `group.next()`.
-    statusRemoveWaitingRelease();
-    result.status = PollStatus::Empty;
-    result.successType = this->successType;
-    unlock();
-    return result;
-  }
-
-  auto waitHead = waitQueue.load(std::memory_order_acquire);
-
-  // ==== 2) Ready task was polled, return with it immediately -----------------
-  while (assumed.readyTasks(this)) {
-    // We loop when the compare_exchange fails.
-    SWIFT_TASK_DEBUG_LOG("poll group = %p, tasks .ready = %d, .pending = %llu",
-                         this, assumed.readyTasks(this), assumed.pendingTasks(this));
-
-    auto assumedStatus = assumed.status;
-    auto newStatus = TaskGroupStatus{assumedStatus};
-    if (!status.compare_exchange_weak(
-            assumedStatus, newStatus.completingPendingReadyWaiting(this).status,
-            /*success*/ std::memory_order_release,
-            /*failure*/ std::memory_order_acquire)) {
-      assumed = TaskGroupStatus{assumedStatus};
-      continue; // We raced with something, try again.
-    }
-#if !SWIFT_CONCURRENCY_EMBEDDED
-    SWIFT_TASK_DEBUG_LOG("poll, after CAS: %s", statusString().c_str());
-#endif
-
-    // We're going back to running the task, so if we suspended before,
-    // we need to flag it as running again.
-    if (hasSuspended) {
-      waitingTask->resumeRunningAfterFailedSuspend();
-    }
-
-    // Success! We are allowed to poll.
-    ReadyQueueItem item;
-    bool taskDequeued = readyQueue.dequeue(item);
-    assert(taskDequeued); (void) taskDequeued;
-
-    auto futureFragment = item.getTask()->futureFragment();
-
-    // Store the task in the result, so after we're done processing it may
-    // be swift_release'd; we kept it alive while it was in the readyQueue by
-    // an additional retain issued as we enqueued it there.
-
-    // Note that the task was detached from the task group when it
-    // completed, so we don't need to do that bit of record-keeping here.
-
-    switch (item.getStatus()) {
-      case ReadyStatus::Success:
-        // Immediately return the polled value
-        result.status = PollStatus::Success;
-        result.storage = futureFragment->getStoragePtr();
-        result.successType = futureFragment->getResultType();
-        result.retainedTask = item.getTask();
-        assert(result.retainedTask && "polled a task, it must be not null");
-        _swift_tsan_acquire(static_cast<Job *>(result.retainedTask));
-        unlock();
-        return result;
-
-      case ReadyStatus::Error:
-        // Immediately return the polled value
-        result.status = PollStatus::Error;
-        result.storage =
-            reinterpret_cast<OpaqueValue *>(futureFragment->getError());
-        result.successType = ResultTypeInfo();
-        result.retainedTask = item.getTask();
-        assert(result.retainedTask && "polled a task, it must be not null");
-        _swift_tsan_acquire(static_cast<Job *>(result.retainedTask));
-        unlock();
-        return result;
-
-      case ReadyStatus::Empty:
-        result.status = PollStatus::Empty;
-        result.storage = nullptr;
-        result.retainedTask = nullptr;
-        result.successType = this->successType;
-        unlock();
-        return result;
-    }
-    swift_Concurrency_fatalError(0, "must return result when status compare-and-swap was successful");
-  }
-
-  // ==== 3) Add to wait queue -------------------------------------------------
-  assert(assumed.readyTasks(this) == 0);
-  _swift_tsan_release(static_cast<Job *>(waitingTask));
-  if (!hasSuspended) {
-    waitingTask->flagAsSuspendedOnTaskGroup(asAbstract(this));
-    hasSuspended = true;
-  }
   while (true) {
-    // Put the waiting task at the beginning of the wait queue.
-    SWIFT_TASK_GROUP_DEBUG_LOG(
-        this, "WATCH OUT, SET WAITER %p ONTO waitQueue.head = %p", waitingTask,
-        authWaitingTask(waitQueue.load(std::memory_order_relaxed)));
-    if (waitQueue.compare_exchange_weak(
-        waitHead, signWaitingTask(waitingTask),
-        /*success*/ std::memory_order_release,
-        /*failure*/ std::memory_order_acquire)) {
-      // we must unlock before running the waiting task,
-      // in order to avoid the potential for the resumed task
-      // to cause a group destroy, in which case the unlock might
-      // attempt memory in an invalid state.
-      unlock();
-#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-      // The logic here is paired with the logic in TaskGroupBase::offer. Once
-      // we run the
-      auto oldTask = _swift_task_clearCurrent();
-      assert(oldTask == waitingTask);
+    if (readyQueue.isEmpty()) {
+      // ==== 1) bail out early if no tasks are pending ------------------------
+      //
+      // The pending count includes the completed tasks which weren't consumed
+      // yet, so there can't be any completed tasks in `incoming` either.
+      if (statusLoadRelaxed().isEmpty(this)) {
+        SWIFT_TASK_DEBUG_LOG("poll group = %p, group is empty, no pending tasks", this);
+        // No tasks in flight, we know no tasks were submitted before this poll
+        // was issued, and if we parked here we'd potentially never be woken up.
+        // Bail out and return `nil` from `group.next()`.
+        assert(!hasSuspended);
+        result.status = PollStatus::Empty;
+        result.successType = this->successType;
+        return result;
+      }
 
-      auto childTask = getTaskRecord()->getFirstChild();
-      assert(childTask != NULL);
+      takeIncomingTasks();
+    }
 
-      SWIFT_TASK_DEBUG_LOG("[RunInline] Switching away from running %p to now running %p", oldTask, childTask);
-      // Run the new task on the same thread now - this should run the new task to
-      // completion. All swift tasks in task-to-thread model run on generic
-      // executor
-      swift_job_run(childTask, SerialExecutorRef::generic());
-      haveRunOneChildTaskInline = true;
+    // ==== 2) Ready task was polled, return with it immediately ---------------
+    ReadyQueueItem item;
+    if (readyQueue.dequeue(item)) {
+      // We're going back to running the task, so if we suspended before,
+      // we need to flag it as running again.
+      if (hasSuspended) {
+        waitingTask->resumeRunningAfterFailedSuspend();
+      }
 
-      SWIFT_TASK_DEBUG_LOG("[RunInline] Switching back from running %p to now running %p", childTask, oldTask);
-      // We are back to being the parent task and now that we've run the child
-      // task, we should reevaluate parent task
-      _swift_task_setCurrent(oldTask);
-      goto reevaluate_if_taskgroup_has_results;
+      statusCompletePending();
+#if !SWIFT_CONCURRENCY_EMBEDDED
+      SWIFT_TASK_DEBUG_LOG("poll, completed task:%p, status: %s",
+                           item.getTask(), statusString().c_str());
 #endif
-      // no ready tasks, so we must wait.
-      result.status = PollStatus::MustWait;
-      _swift_task_clearCurrent();
+
+      // Store the task in the result, so after we're done processing it may
+      // be swift_release'd; we kept it alive while it was in the group by
+      // an additional retain issued as we stored it there.
+      result = PollResult::get(item.getTask(), item.hadErrorResult());
+      assert(result.retainedTask && "polled a task, it must be not null");
+      _swift_tsan_acquire(static_cast<Job *>(result.retainedTask));
       return result;
-    } // else, try again
+    }
+
+    // ==== 3) Wait for a task to complete -------------------------------------
+    //
+    // Once we put the waiting marker into `incoming`, a completing child task
+    // may resume us at any time, so we must be fully prepared to be resumed
+    // before doing so.
+    _swift_tsan_release(static_cast<Job *>(waitingTask));
+    if (!hasSuspended) {
+      waitingTask->flagAsSuspendedOnTaskGroup(asAbstract(this));
+      hasSuspended = true;
+    }
+    waitQueue.store(signWaitingTask(waitingTask), std::memory_order_relaxed);
+
+    // This release pairs with the acquire of the child task that takes the
+    // marker out of `incoming`, publishing the waiting task to it.
+    uintptr_t expected = IncomingEmpty;
+    if (!incoming.compare_exchange_strong(expected, IncomingWaiting,
+                                          /*success*/ std::memory_order_release,
+                                          /*failure*/ std::memory_order_relaxed)) {
+      // A child task completed since we looked at `incoming`, so rather than
+      // waiting, take it.
+      SWIFT_TASK_GROUP_DEBUG_LOG(this, "poll, task completed while trying to wait, incoming:%p",
+                                 reinterpret_cast<void *>(expected));
+      waitQueue.store(nullptr, std::memory_order_relaxed);
+      continue;
+    }
+
+    // We may be resumed, and the group destroyed, at any time now, so we must
+    // not touch the group anymore; except in the task-to-thread model, where
+    // child tasks only run when we run them.
+#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
+    // The logic here is paired with the logic in TaskGroupBase::offer. Once
+    // we run the
+    auto oldTask = _swift_task_clearCurrent();
+    assert(oldTask == waitingTask);
+
+    auto childTask = getTaskRecord()->getFirstChild();
+    assert(childTask != NULL);
+
+    SWIFT_TASK_DEBUG_LOG("[RunInline] Switching away from running %p to now running %p", oldTask, childTask);
+    // Run the new task on the same thread now - this should run the new task to
+    // completion. All swift tasks in task-to-thread model run on generic
+    // executor
+    swift_job_run(childTask, SerialExecutorRef::generic());
+
+    SWIFT_TASK_DEBUG_LOG("[RunInline] Switching back from running %p to now running %p", childTask, oldTask);
+    // We are back to being the parent task and now that we've run the child
+    // task, we should reevaluate parent task
+    _swift_task_setCurrent(oldTask);
+    waitQueue.store(nullptr, std::memory_order_relaxed);
+#else
+    // no ready tasks, so we must wait.
+    result.status = PollStatus::MustWait;
+    _swift_task_clearCurrent();
+    return result;
+#endif
   }
 }
 
