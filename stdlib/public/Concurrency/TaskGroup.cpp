@@ -38,7 +38,6 @@
 #include "swift/Runtime/Config.h"
 #include "swift/Runtime/Heap.h"
 #include "swift/Runtime/HeapObject.h"
-#include "swift/Threading/Mutex.h"
 #include <atomic>
 #include <new>
 
@@ -320,39 +319,19 @@ public:
   };
 
 protected:
-// Guard with SWIFT_THREADING_NONE and not just SWIFT_STDLIB_SINGLE_THREADED_CONCURRENCY 
-// because the latter just means that the global executor is cooperative, 
-// but it doesn't mean that the target platform is always single-threaded. For example, on 
-// wasm32-unknown-wasip1-threads, the global executor is cooperative, but users can still set up their 
-// own TaskExecutor with multiple threads.
-#if SWIFT_THREADING_NONE || SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-  // Synchronization is simple here. In a single threaded mode, all swift tasks
-  // run on a single thread so no coordination is needed. In a task-to-thread
-  // model, only the parent task which created the task group can
-  //
-  //   (a) add child tasks to a group
-  //   (b) run the child tasks
-  //
-  // So we shouldn't need to worry about coordinating between child tasks and
-  // parents in a task group
-  void lock() const {}
-  void unlock() const {}
-#else
-  // Only used by DiscardingTaskGroup, an AccumulatingTaskGroup coordinates its
-  // child tasks without a lock, see AccumulatingTaskGroup::incoming.
-  mutable Mutex mutex_;
-
-  void lock() const { mutex_.lock(); }
-  void unlock() const { mutex_.unlock(); }
-#endif
-
-  /// Used for queue management, counting number of waiting and ready tasks
+  /// The number of pending tasks, and whether a task is waiting on the
+  /// group, see TaskGroupStatus.
   std::atomic<uint64_t> status;
 
-  /// The task currently waiting on `group.next()`.  Since only the owning
-  /// task can ever be waiting on a group, this is just either a reference
-  /// to that task or null. The task pointer is signed with the address of
-  /// this field; use signWaitingTask and authWaitingTask.
+  /// The task currently waiting on the group, in `next()` or `waitAll()`.
+  /// Since only the owning task can ever be waiting on a group, this is just
+  /// either a reference to that task or null. The task pointer is signed
+  /// with the address of this field; use signWaitingTask and authWaitingTask.
+  ///
+  /// The waiting task is stored here before it is published as waiting
+  /// (in AccumulatingTaskGroup::incoming or in the status of a
+  /// DiscardingTaskGroup), and only the one task which observes that
+  /// publication and takes it back claims it.
   std::atomic<AsyncTask *> waitQueue;
 
   AsyncTask *signWaitingTask(AsyncTask *task) {
@@ -441,8 +420,9 @@ public:
   /// may claim it; each kind of group decides who that is in its own way.
   AsyncTask *claimWaitingTask();
 
-  /// Should be the final operation a group locking operation performs e.g. in waitAll or offer.
-  /// This resumes unlocks the group and resumes the waiting task.
+  /// Should be the final operation of the task which claimed the waiting
+  /// task, e.g. in waitAll or offer: it schedules the waiting task, which may
+  /// then destroy the group at any time.
   void runWaitingTask(PreparedWaitingTask prepared);
 
   // ==== Status manipulation -------------------------------------------------
@@ -462,10 +442,6 @@ public:
   ///
   /// Returns `true` if this is the first time cancelling the group, false otherwise.
   bool isCancelled() const;
-
-  /// Mark the waiting status bit.
-  /// A waiting task MUST have been already enqueued in the `waitQueue`.
-  TaskGroupStatus statusMarkWaitingAssumeRelease();
 
   /// Add a pending task. Returns whether the group is cancelled.
   bool statusAddPendingTask(bool unconditionally);
@@ -555,6 +531,14 @@ struct TaskGroupStatus {
 
   bool isEmpty(const TaskGroupBase *group) {
     return pendingTasks(group) == 0;
+  }
+
+  /// The pending count of a discarding group.
+  ///
+  /// Unlike `pendingTasks(group)`, this does not access the group, so it can
+  /// be used after the group may have been destroyed.
+  uint64_t discardingPendingTasks() {
+    return status & maskDiscardingPending;
   }
 
   static void reportPendingTaskOverflow(TaskGroupBase* group, TaskGroupStatus status) {
@@ -694,15 +678,6 @@ bool TaskGroupBase::isEmpty() const {
 uint64_t TaskGroupBase::pendingTasks() const {
   auto s = TaskGroupStatus{status.load(std::memory_order_relaxed)};
   return s.pendingTasks(this);
-}
-
-TaskGroupStatus TaskGroupBase::statusMarkWaitingAssumeRelease() {
-  auto old = status.fetch_or(TaskGroupStatus::waiting,
-                             std::memory_order_release);
-  TaskGroupStatus newStatus{old | TaskGroupStatus::waiting};
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "statusMarkWaitingAssumeRelease %s",
-                             newStatus.to_string(this).c_str());
-  return newStatus;
 }
 
 /// Add a single pending task to the status counter.
@@ -904,11 +879,11 @@ class DiscardingTaskGroup: public TaskGroupBase {
   /// rather than the failed child task, lets failed children be detached and
   /// destroyed as soon as they complete, like successful ones.
   ///
-  /// Child tasks store into the slot without taking the group lock, using a
-  /// compare-and-swap from null, so concurrently failing children agree on
-  /// the first error. The slot is only emptied by whoever resumes the waiting
-  /// task: the owning task in `waitAll`, or the child completing the last
-  /// pending task while the owner is suspended.
+  /// Child tasks store into the slot using a compare-and-swap from null, so
+  /// concurrently failing children agree on the first error. The slot is
+  /// only emptied by whoever resumes the waiting task: the owning task in
+  /// `waitAll`, or the child completing the last pending task while the
+  /// owner is suspended.
   std::atomic<SwiftError *> storedError;
 
 public:
@@ -935,16 +910,35 @@ public:
 
   /// Decrement the pending status count.
   /// Returns the *assumed* new status, including the just performed -1.
-  TaskGroupStatus statusCompletePendingAssumeRelease() {
+  ///
+  /// Unless this completed the last pending task while a task is waiting on
+  /// the group, the group may be destroyed as soon as this returns, so the
+  /// caller must not touch the group anymore.
+  ///
+  /// The release publishes the completed task's error (if any) to the task
+  /// which resumes the waiting task, and the acquire makes the errors of all
+  /// previously completed tasks visible to it, if that's us.
+  TaskGroupStatus statusCompletePending() {
     auto old = status.fetch_sub(TaskGroupStatus::onePendingTask,
-                                std::memory_order_release);
-    assert(TaskGroupStatus{old}.pendingTasks(this) > 0 && "attempted to decrement pending count when it was 0 already");
-    SWIFT_TASK_GROUP_DEBUG_LOG(
-        this, "statusComplete = %s",
-        TaskGroupStatus{status.load(std::memory_order_relaxed)}
-            .to_string(this)
-            .c_str());
+                                std::memory_order_acq_rel);
+    assert(TaskGroupStatus{old}.discardingPendingTasks() > 0 && "attempted to decrement pending count when it was 0 already");
     return TaskGroupStatus{old - TaskGroupStatus::onePendingTask};
+  }
+
+  /// Set the waiting status bit.
+  /// The waiting task MUST have been already stored in the `waitQueue`.
+  ///
+  /// Returns the status from *before* setting the bit. The release publishes
+  /// the waiting task to the child task completing the last pending task,
+  /// and the acquire makes the errors of all completed tasks visible to us.
+  ///
+  /// Unless there were no pending tasks left, the waiting task may be resumed
+  /// and destroy the group as soon as this returns, so the caller must not
+  /// touch the group anymore.
+  TaskGroupStatus statusMarkWaiting() {
+    auto old = status.fetch_or(TaskGroupStatus::waiting,
+                               std::memory_order_acq_rel);
+    return TaskGroupStatus{old};
   }
 
   virtual void offer(AsyncTask *completed, AsyncContext *context) override;
@@ -990,7 +984,7 @@ public:
   /// Store the error thrown by the group's body, replacing (and releasing)
   /// any error previously stored by a child task. The body error always wins.
   ///
-  /// Must be called by the owning task, holding the group lock.
+  /// Must be called by the owning task, before it waits for the group.
   void storeBodyError(SwiftError *error);
 
   /// Take the stored error out of the group, if any.
@@ -1000,11 +994,15 @@ public:
   SwiftError *takeStoredError();
 
 private:
+  /// Resume the waiting task synchronously, since all tasks have completed
+  /// before it got to wait for them, with the stored error, if any.
+  void resumeWaitingTaskInline(AsyncTask *waitingTask);
+
   /// Resume the waiting task with the given error (if not null), or with a
   /// successful (empty) completion otherwise.
   ///
-  /// Must be called while holding the TaskGroup lock, after the last pending
-  /// task was completed and the waiting task was claimed.
+  /// Must be called after the last pending task was completed, by the task
+  /// which is responsible for resuming the waiting task.
   PreparedWaitingTask prepareWaitingTaskWithError(AsyncTask *waitingTask,
                                                   SwiftError *error);
 };
@@ -1170,9 +1168,8 @@ void TaskGroup::addChildTask(AsyncTask *child) {
   // case, the work ends up being non-concurrent with the parent task.
 
   // The task status record lock is held during this operation, which
-  // prevents us from racing with cancellation or escalation.  We don't
-  // need to acquire the task group lock because the child list is only
-  // accessed under the task status record lock.
+  // prevents us from racing with cancellation or escalation.  The child
+  // list is only accessed under the task status record lock.
   auto base = asBaseImpl(this);
   auto record = base->getTaskRecord();
   record->attachChild(child);
@@ -1184,9 +1181,8 @@ void TaskGroup::removeChildTask(AsyncTask *child) {
   auto groupRecord = asBaseImpl(this)->getTaskRecord();
 
   // The task status record lock is held during this operation, which
-  // prevents us from racing with cancellation or escalation.  We don't
-  // need to acquire the task group lock because the child list is only
-  // accessed under the task status record lock.
+  // prevents us from racing with cancellation or escalation.  The child
+  // list is only accessed under the task status record lock.
   groupRecord->detachChild(child);
 }
 
@@ -1459,8 +1455,7 @@ void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context)
 
   // Until we complete the pending task below, the group cannot become empty,
   // and thus the owning task cannot return from waitAll and destroy the group.
-  // So everything which does not need to coordinate with the waiting task is
-  // done first, without holding the group lock.
+  // So everything that needs the group is done first.
   if (error) {
     // We only keep the first error (or the body's error) around; storing the
     // error itself rather than retaining the failed task allows us to detach
@@ -1478,25 +1473,33 @@ void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context)
   // completed task can always be detached immediately.
   _swift_taskGroup_detachChild(asAbstract(this), completedTask);
 
-  lock();
-
   // Since there is no ready count to keep track of in this mode, the
   // completion of a task is just a decrement of the pending count.
-  auto afterComplete = statusCompletePendingAssumeRelease();
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, complete, status afterComplete:%s",
-                             afterComplete.to_string(this).c_str());
+  auto afterComplete = statusCompletePending();
 
-  if (!afterComplete.hasWaitingTask() || afterComplete.pendingTasks(this) != 0) {
+  // Note that we may only look at the group again if we're resuming the
+  // waiting task, so we must not use `afterComplete.pendingTasks(this)`.
+  if (!afterComplete.hasWaitingTask() || afterComplete.discardingPendingTasks() != 0) {
     // Either other tasks are still pending, or nobody is waiting yet, in which
     // case waitAll will observe the empty group (and the stored error, if any)
-    // as it gets to run.
-    return unlock();
+    // when it marks itself as waiting.
+    //
+    // The owning task may destroy the group at any time now, so we must not
+    // touch the group anymore.
+    SWIFT_TASK_GROUP_DEBUG_LOG_0(this, "offer, completed task:%p, not resuming",
+                                 completedTask);
+    return;
   }
 
   // This was the last pending task, and the owning task is waiting for it.
   //
-  // We grab the waiting task while holding the group lock, because this
-  // allows a single task to get the waiting task and attempt to complete it.
+  // Both the owning task setting the waiting bit and us completing the last
+  // pending task are read-modify-writes of the status, so only one of us can
+  // observe the other one having done so: if it's us, we are the only task
+  // which may resume the waiting task, and the waiting task cannot resume
+  // (and destroy the group) before we do so.
+  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, complete, status afterComplete:%s",
+                             afterComplete.to_string(this).c_str());
   auto waitingTask = claimWaitingTask();
 
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
@@ -1505,18 +1508,12 @@ void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context)
   // waitAll re-evaluates the group once we return to it, and will find the
   // stored error (if any) itself.
   (void)waitingTask;
-  return unlock();
 #else
   // All other tasks have completed, and each stored its error (if any) before
   // completing, so the stored error is final now; the waiting task is
   // suspended, and so we are the only one who may take it.
   SwiftError *storedError = takeStoredError();
   auto prepared = prepareWaitingTaskWithError(waitingTask, storedError);
-
-  // We must unlock before running the waiting task, in order to avoid the
-  // potential for the resumed task to cause a group destroy, in which case
-  // the unlock might attempt memory in an invalid state.
-  unlock();
   runWaitingTask(prepared);
 #endif
 }
@@ -1560,7 +1557,6 @@ AccumulatingTaskGroup::prepareWaitingTaskWithTask(AsyncTask *waitingTask,
   return {waitingTask};
 }
 
-/// Must be called while holding the TaskGroup lock.
 TaskGroupBase::PreparedWaitingTask
 DiscardingTaskGroup::prepareWaitingTaskWithError(AsyncTask *waitingTask,
                                                  SwiftError *error) {
@@ -1841,15 +1837,22 @@ static void swift_taskGroup_waitAllImpl(
       resultPointer, callerContext, resumeFunction, rawContext);
 }
 
+void DiscardingTaskGroup::resumeWaitingTaskInline(AsyncTask *waitingTask) {
+  // All tasks have completed and each stored its error (if any) before
+  // completing, so the stored error is final now.
+  SwiftError *error = takeStoredError();
+  SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, no pending tasks, resume inline with error:%p", error);
+  auto prepared = prepareWaitingTaskWithError(waitingTask, error);
+  prepared.waitingTask->runInFullyEstablishedContext();
+}
+
 void DiscardingTaskGroup::waitAll(SwiftError *bodyError, AsyncTask *waitingTask,
                                   OpaqueValue *resultPointer,
                                   SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
                                   ThrowingTaskFutureWaitContinuationFunction *resumeFunction,
                                   AsyncContext *rawContext) {
-  lock();
-
-  // must mutate the waiting task while holding the group lock,
-  // so we don't get an offer concurrently trying to do so
+  // We must set up the waiting task before we mark it as waiting, since the
+  // child task completing the last pending task may resume it right away.
   waitingTask->ResumeTask = task_group_wait_resume_adapter;
   waitingTask->ResumeContext = rawContext;
 
@@ -1882,74 +1885,71 @@ void DiscardingTaskGroup::waitAll(SwiftError *bodyError, AsyncTask *waitingTask,
 #endif
   // ==== 2) may be able to bail out early if no tasks are pending -------------
   //
-  // Paired with a release when marking Waiting,
-  // otherwise we don't modify the status
+  // This acquire pairs with the release of every completing child task,
+  // making their stored errors visible to us.
   auto assumed = statusLoadAcquire();
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, status = %s", assumed.to_string(this).c_str());
   if (assumed.isEmpty(this)) {
     // No tasks in flight, we know no tasks were submitted before this poll
     // was issued, and if we parked here we'd potentially never be woken up.
-    auto prepared = prepareWaitingTaskWithError(waitingTask, takeStoredError());
-
-    // We MUST release the lock before we resume the waiting task, because the resumption
-    // will allow it to destroy the task group, in which case the unlock()
-    // would be performed on freed memory (!)
-    unlock();
-
-    prepared.waitingTask->runInFullyEstablishedContext();
-    return;
+    return resumeWaitingTaskInline(waitingTask);
   }
 
-  // ==== 3) Add to wait queue -------------------------------------------------
-
-  auto waitHead = waitQueue.load(std::memory_order_acquire);
+  // ==== 3) Wait for the pending tasks to complete ----------------------------
+  //
+  // Once we are marked as waiting, the child task completing the last pending
+  // task may resume us at any time, so we must be fully prepared to be
+  // resumed before doing so.
   _swift_tsan_release(static_cast<Job *>(waitingTask));
   if (!hasSuspended) {
     waitingTask->flagAsSuspendedOnTaskGroup(asAbstract(this));
     hasSuspended = true;
   }
-  while (true) {
-    // Put the waiting task at the beginning of the wait queue.
-    if (waitQueue.compare_exchange_weak(
-        waitHead, signWaitingTask(waitingTask),
-        /*success*/ std::memory_order_release,
-        /*failure*/ std::memory_order_acquire)) {
-      statusMarkWaitingAssumeRelease();
-      SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, marked waiting status = %s", statusString().c_str());
+  waitQueue.store(signWaitingTask(waitingTask), std::memory_order_relaxed);
 
+  // The waiting bit is never cleared again: waitAll is the last operation on
+  // a discarding group, performed exactly once, at the end of its body.
+  auto beforeWaiting = statusMarkWaiting();
+  if (beforeWaiting.discardingPendingTasks() == 0) {
+    // The last pending task completed after we checked above, but before we
+    // marked ourselves as waiting, so it did not resume us, and nobody will.
+    waitQueue.store(nullptr, std::memory_order_relaxed);
+    waitingTask->resumeRunningAfterFailedSuspend();
+    return resumeWaitingTaskInline(waitingTask);
+  }
+
+  // We may be resumed, and the group destroyed, at any time now, so we must
+  // not touch the group anymore; except in the task-to-thread model, where
+  // child tasks only run when we run them.
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-      // The logic here is paired with the logic in TaskGroupBase::offer. Once
-      // we run the
-      auto oldTask = _swift_task_clearCurrent();
-      assert(oldTask == waitingTask);
+  // The logic here is paired with the logic in TaskGroupBase::offer. Once
+  // we run the
+  auto oldTask = _swift_task_clearCurrent();
+  assert(oldTask == waitingTask);
 
-      auto childTask = getTaskRecord()->getFirstChild();
-      assert(childTask != NULL);
+  auto childTask = getTaskRecord()->getFirstChild();
+  assert(childTask != NULL);
 
-      SWIFT_TASK_DEBUG_LOG("[RunInline] Switching away from running %p to now running %p", oldTask, childTask);
-      // Run the new task on the same thread now - this should run the new task to
-      // completion. All swift tasks in task-to-thread model run on generic
-      // executor
-      swift_job_run(childTask, SerialExecutorRef::generic());
+  SWIFT_TASK_DEBUG_LOG("[RunInline] Switching away from running %p to now running %p", oldTask, childTask);
+  // Run the new task on the same thread now - this should run the new task to
+  // completion. All swift tasks in task-to-thread model run on generic
+  // executor
+  swift_job_run(childTask, SerialExecutorRef::generic());
 
-      SWIFT_TASK_DEBUG_LOG("[RunInline] Switching back from running %p to now running %p", childTask, oldTask);
-      // We are back to being the parent task and now that we've run the child
-      // task, we should reevaluate parent task
-      _swift_task_setCurrent(oldTask);
-      goto reevaluate_if_TaskGroup_has_results;
+  SWIFT_TASK_DEBUG_LOG("[RunInline] Switching back from running %p to now running %p", childTask, oldTask);
+  // We are back to being the parent task and now that we've run the child
+  // task, we should reevaluate parent task
+  _swift_task_setCurrent(oldTask);
+  goto reevaluate_if_TaskGroup_has_results;
 #endif
-      // The waiting task has been queued on the channel,
-      // there were pending tasks so it will be woken up eventually.
+  // The waiting task has been queued on the channel,
+  // there were pending tasks so it will be woken up eventually.
 #ifdef __ARM_ARCH_7K__
-      workaround_function_swift_taskGroup_waitAllImpl(
-         resultPointer, callerContext, asAbstract(this), bodyError, resumeFunction, rawContext);
+  workaround_function_swift_taskGroup_waitAllImpl(
+     resultPointer, callerContext, asAbstract(this), bodyError, resumeFunction, rawContext);
 #endif /* __ARM_ARCH_7K__ */
 
-      _swift_task_clearCurrent();
-      unlock();
-      return;
-    } // else, try again
-  }
+  _swift_task_clearCurrent();
 }
 
 // =============================================================================
