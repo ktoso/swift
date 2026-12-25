@@ -444,29 +444,6 @@ public:
   /// up whenever a task calls next() the next time.
   SWIFT_CONCURRENCY_ABSTRACT(virtual void offer(AsyncTask *completed, AsyncContext *context));
 
-  /// Attempt to park the `waitingTask` in the waiting queue.
-  ///
-  /// If unable to complete the waiting task immediately (with an readily
-  /// available completed task), either returns an `PollStatus::Empty`
-  /// result if it is known that there are no pending tasks in the group,
-  /// or a `PollStatus::MustWait` result if there are tasks in flight
-  /// and the waitingTask eventually be woken up by a completion.
-  ///
-  /// A `discardResults` TaskGroup is not able to wait on individual completions,
-  /// instead, it can only await on "all pending tasks have been processed".
-  ///
-  /// There can be only at-most-one waiting task on a group at any given time,
-  /// and the waiting task is expected to be the parent task in which the group
-  /// body is running.
-  ///
-  /// \param bodyError error thrown by the body of a with...TaskGroup method
-  /// \param waitingTask the task waiting on the group
-  /// \param rawContext used to resume the waiting task
-  void waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
-                     OpaqueValue *resultPointer, SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
-                     ThrowingTaskFutureWaitContinuationFunction *resumeFunction,
-                     AsyncContext *rawContext);
-
   // Enqueue the completed task onto ready queue if there are no waiting tasks yet
   SWIFT_CONCURRENCY_ABSTRACT(virtual void enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult));
 
@@ -1022,6 +999,29 @@ public:
   /// and the waitingTask eventually be woken up by a completion.
   PollResult poll(AsyncTask *waitingTask);
 
+  /// Wait until all pending tasks of the group have completed, and resume
+  /// the `waitingTask` with the error to throw, if any: the error thrown by
+  /// the group's body (`bodyError`) or else the first error thrown by a child
+  /// task.
+  ///
+  /// A discarding group is not able to wait on individual completions,
+  /// instead, it can only await on "all pending tasks have been processed".
+  /// Accumulating groups wait for all of their tasks by repeatedly calling
+  /// `next()` instead.
+  ///
+  /// There can be only at-most-one waiting task on a group at any given time,
+  /// and the waiting task is expected to be the parent task in which the group
+  /// body is running.
+  ///
+  /// \param bodyError error thrown by the body of a with...TaskGroup method
+  /// \param waitingTask the task waiting on the group
+  /// \param rawContext used to resume the waiting task
+  void waitAll(SwiftError *bodyError, AsyncTask *waitingTask,
+               OpaqueValue *resultPointer,
+               SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
+               ThrowingTaskFutureWaitContinuationFunction *resumeFunction,
+               AsyncContext *rawContext);
+
   /// Store the error of a failed child task, unless an error is already
   /// stored, in which case the first stored error wins.
   ///
@@ -1084,7 +1084,6 @@ static DiscardingTaskGroup *asDiscardingImpl(TaskGroupBase *group) {
   assert(group->isDiscardingResults());
   return static_cast<DiscardingTaskGroup*>(group);
 }
-[[maybe_unused]]
 static DiscardingTaskGroup *asDiscardingImpl(TaskGroup *group) {
   assert(group->isDiscardingResults());
   return asDiscardingImpl(asBaseImpl(group));
@@ -1928,14 +1927,17 @@ static void swift_taskGroup_waitAllImpl(
     AsyncContext *rawContext) {
   auto waitingTask = swift_task_getCurrent();
 
-  auto group = asBaseImpl(_group);
+  // Only discarding groups wait for all of their tasks at once, accumulating
+  // groups use `next()`, see TaskGroup.waitForAll
+  auto group = asDiscardingImpl(_group);
   return group->waitAll(
       bodyError, waitingTask,
       resultPointer, callerContext, resumeFunction, rawContext);
 }
 
-void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
-                                  OpaqueValue *resultPointer, SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
+void DiscardingTaskGroup::waitAll(SwiftError *bodyError, AsyncTask *waitingTask,
+                                  OpaqueValue *resultPointer,
+                                  SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
                                   ThrowingTaskFutureWaitContinuationFunction *resumeFunction,
                                   AsyncContext *rawContext) {
   lock();
@@ -1973,18 +1975,14 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
 
   // ==== 1) may be able to bail out early if no tasks are pending -------------
   if (assumed.isEmpty(this)) {
-    /// A discarding task group may be empty already, but have stored an error that must be thrown
+    /// The group may be empty already, but have stored an error that must be thrown
     /// out of waitAll - providing the "the first error gets thrown" semantics of the group.
     ///
     /// We own the +1 retain of the stored error once we took it out of the group.
-    SwiftError *storedError = nullptr;
-    if (isDiscardingResults()) {
-      // ---- 1.1) A discarding group needs to check if there is a stored error to throw
-      storedError = asDiscardingImpl(this)->takeStoredError();
-      if (storedError) {
-        result = PollResult::getError(storedError);
-      } // else, we're definitely Empty
-    } // else (in an accumulating group), a waitAll can bail out early Empty
+    SwiftError *storedError = takeStoredError();
+    if (storedError) {
+      result = PollResult::getError(storedError);
+    } // else, we're definitely Empty
 
     SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, early return, no pending tasks, bodyError:%p, status = %s",
                                bodyError,  assumed.to_string(this).c_str());
@@ -2018,9 +2016,9 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
 
   // ==== 2) Add to wait queue -------------------------------------------------
 
-  // ---- 2.1) Discarding task group must store the bodyError before we park
-  if (bodyError && isDiscardingResults()) {
-    asDiscardingImpl(this)->storeBodyError(bodyError);
+  // ---- 2.1) Store the bodyError before we park
+  if (bodyError) {
+    storeBodyError(bodyError);
   }
 
   auto waitHead = waitQueue.load(std::memory_order_acquire);
