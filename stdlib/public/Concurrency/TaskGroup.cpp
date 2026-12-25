@@ -1861,71 +1861,46 @@ void DiscardingTaskGroup::waitAll(SwiftError *bodyError, AsyncTask *waitingTask,
   context->successResultPointer = resultPointer;
 
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, bodyError = %p, status = %s", bodyError, statusString().c_str());
-  PollResult result = PollResult::getEmpty(this->successType);
-  result.status = PollStatus::Empty;
-  result.storage = nullptr;
-  result.retainedTask = nullptr;
+
+  // ==== 1) Store the error thrown by the body, if any ------------------------
+  //
+  // From now on, the error to throw out of waitAll is simply the stored
+  // error, whether we resume ourselves or are resumed by a child task.
+  if (bodyError) {
+#if SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS
+    storeBodyError(bodyError);
+#else
+    storeChildError(bodyError);
+#endif
+  }
 
   // Have we suspended the task?
   bool hasSuspended = false;
 
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-  bool haveRunOneChildTaskInline = false;
   reevaluate_if_TaskGroup_has_results:;
 #endif
+  // ==== 2) may be able to bail out early if no tasks are pending -------------
+  //
   // Paired with a release when marking Waiting,
   // otherwise we don't modify the status
   auto assumed = statusLoadAcquire();
-
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, status = %s", assumed.to_string(this).c_str());
-
-  // ==== 1) may be able to bail out early if no tasks are pending -------------
   if (assumed.isEmpty(this)) {
-    /// The group may be empty already, but have stored an error that must be thrown
-    /// out of waitAll - providing the "the first error gets thrown" semantics of the group.
-    ///
-    /// We own the +1 retain of the stored error once we took it out of the group.
-    SwiftError *storedError = takeStoredError();
-    if (storedError) {
-      result = PollResult::getError(storedError);
-    } // else, we're definitely Empty
-
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "waitAll, early return, no pending tasks, bodyError:%p, status = %s",
-                               bodyError,  assumed.to_string(this).c_str());
     // No tasks in flight, we know no tasks were submitted before this poll
     // was issued, and if we parked here we'd potentially never be woken up.
-
-#if SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS
-    if (bodyError) {
-      fillGroupNextErrorResult(context, bodyError);
-    } else {
-      fillGroupNextResult(context, result);
-    }
-#else // so, not SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS
-    fillGroupNextResult(context, polled);
-#endif // SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS
-    assert(!result.retainedTask &&
-           "waitAll never completes with a retained child task");
-
-    // Filling the result retained the error, if it was used.
-    if (storedError)
-      swift_errorRelease(storedError);
+    auto prepared = prepareWaitingTaskWithError(waitingTask, takeStoredError());
 
     // We MUST release the lock before we resume the waiting task, because the resumption
     // will allow it to destroy the task group, in which case the unlock()
     // would be performed on freed memory (!)
     unlock();
 
-    waitingTask->runInFullyEstablishedContext();
+    prepared.waitingTask->runInFullyEstablishedContext();
     return;
   }
 
-  // ==== 2) Add to wait queue -------------------------------------------------
-
-  // ---- 2.1) Store the bodyError before we park
-  if (bodyError) {
-    storeBodyError(bodyError);
-  }
+  // ==== 3) Add to wait queue -------------------------------------------------
 
   auto waitHead = waitQueue.load(std::memory_order_acquire);
   _swift_tsan_release(static_cast<Job *>(waitingTask));
@@ -1956,7 +1931,6 @@ void DiscardingTaskGroup::waitAll(SwiftError *bodyError, AsyncTask *waitingTask,
       // completion. All swift tasks in task-to-thread model run on generic
       // executor
       swift_job_run(childTask, SerialExecutorRef::generic());
-      haveRunOneChildTaskInline = true;
 
       SWIFT_TASK_DEBUG_LOG("[RunInline] Switching back from running %p to now running %p", childTask, oldTask);
       // We are back to being the parent task and now that we've run the child
